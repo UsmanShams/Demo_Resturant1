@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: restaurant-system
+    runtime: node
+    plan: free
+    buildCommand: npm install --omit=dev
+    startCommand: node server.js
+    healthCheckPath: /api/public
+    envVars:
+      - key: DATABASE_URL
+        sync: false
