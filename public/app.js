@@ -428,7 +428,7 @@ function ownerMenu() {
   if (!S.categories.some((c) => c.id === ui.ownerCat)) ui.ownerCat = S.categories[0]?.id || null;
   const cat = S.categories.find((c) => c.id === ui.ownerCat), items = S.items.filter((i) => i.catId === ui.ownerCat);
   return `<div class="head"><h1>Menu</h1><button class="btn" data-a="item" ${S.categories.length ? '' : 'disabled'}>${I.plus} Add item</button></div>
-    <div class="grid2" style="grid-template-columns:minmax(0,320px) minmax(0,1fr)"><section class="panel"><h2>Categories</h2>
+    <div class="grid2 menu-grid"><section class="panel"><h2>Categories</h2>
       <div class="cats">${S.categories.map((c, i) => `<div class="catrow${c.id === ui.ownerCat ? ' on' : ''}"><button class="nm" data-a="cat" data-id="${c.id}">${esc(c.name)} <span class="mute sm">${S.items.filter((x) => x.catId === c.id).length}</span></button>
         <button class="ib" data-a="catmove" data-id="${c.id}" data-dir="-1" aria-label="Move up" ${i ? '' : 'disabled'}>${I.up}</button><button class="ib" data-a="catmove" data-id="${c.id}" data-dir="1" aria-label="Move down" ${i < S.categories.length - 1 ? '' : 'disabled'}>${I.down}</button><button class="ib" data-a="catedit" data-id="${c.id}" aria-label="Rename">${I.edit}</button></div>`).join('')}</div>
       <form data-f="cat" style="display:flex;gap:8px;margin-top:12px"><input class="in" id="newcat" placeholder="New category, e.g. Starters" maxlength="40" required><button class="btn" aria-label="Add category">${I.plus}</button></form></section>
