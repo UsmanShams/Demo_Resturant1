@@ -84,17 +84,18 @@
     else if (has('ready')) code = 'ready';
     else if (has('cooking')) code = 'cooking';
     else if (live.length) code = 'dining';
-    if (calls.some((c) => c.type === 'bill') && (code === 'dining' || code === 'free')) code = 'bill';
+    else if (t?.open) code = 'open';
+    if (calls.some((c) => c.type === 'bill') && (code === 'dining' || code === 'free' || code === 'open')) code = 'bill';
     const total = live.filter((o) => o.status !== 'placed').reduce((a, o) => a + orderTotal(o), 0);
     return { code, orders: os, calls, total, since: live.length ? Math.min(...live.map((o) => o.at)) : null };
   }
-  const LABEL = { free: 'Free', placed: 'New order', cooking: 'Cooking', ready: 'Ready to serve', dining: 'Dining', bill: 'Wants the bill' };
+  const LABEL = { free: 'Free', open: 'Open for guests', placed: 'New order', cooking: 'Cooking', ready: 'Ready to serve', dining: 'Dining', bill: 'Wants the bill' };
 
   const CAN = {
     placeOrder: ['customer'], callWaiter: ['customer'],
     confirmOrder: ['owner', 'reception'], rejectOrder: ['owner', 'reception'], closeTable: ['owner', 'reception'],
     markReady: ['owner', 'kitchen'], toggleItem: ['owner', 'kitchen'],
-    markServed: ['owner', 'waiter'], ackCall: ['owner', 'waiter', 'reception'],
+    markServed: ['owner', 'waiter'], ackCall: ['owner', 'waiter', 'reception'], openTable: ['owner', 'waiter', 'reception'],
     saveItem: ['owner'], deleteItem: ['owner'], saveCategory: ['owner'], deleteCategory: ['owner'], moveCategory: ['owner'],
     setTableCount: ['owner'], newTableKey: ['owner'], saveSettings: ['owner'], setPins: ['owner']
   };
@@ -116,7 +117,11 @@
     let result = null;
     switch (type) {
       case 'placeOrder': {
-        const t = table(s, actor.table);
+        const t = table(s, actor.table), mine = sessionOrders(s, t.n);
+        // a photo of the QR code taken earlier cannot be used to order from elsewhere: when the owner turns this on,
+        // a table takes orders only after a staff member opens it for the guests sitting there
+        if (s.settings.lockTables && !t.open && !mine.some((o) => o.status !== 'rejected')) fail('Please ask a staff member to open your table for ordering.');
+        if (mine.filter((o) => o.status === 'placed').length >= 3) fail('Your earlier orders are still waiting for the restaurant to confirm them. Please wait a moment.');
         if (!Array.isArray(p.lines) || !p.lines.length) fail('Your order is empty');
         if (p.lines.length > 60) fail('That is a very big order. Please ask the staff.');
         const items = p.lines.map((l) => {
@@ -157,9 +162,10 @@
           s.sales.push({ id: uid('s'), table: t.n, session: t.session, at: now, subtotal, tax, total: subtotal + tax, method, orders: served.map((o) => o.id) });
           result = { total: subtotal + tax };
         }
-        t.session += 1; t.calls = [];
+        t.session += 1; t.calls = []; t.open = false;
         break;
       }
+      case 'openTable': { const t = table(s, p.table); if (!t) fail('Table not found'); t.open = true; break; }
       case 'toggleItem': { const it = s.items.find((i) => i.id === p.id); if (!it) fail('Item not found'); it.available = !it.available; break; }
       case 'saveItem': {
         const name = clean(p.name, 60); if (name.length < 2) fail('Give the item a name');
@@ -201,6 +207,7 @@
         if (p.taxRate !== undefined) { const v = Number(p.taxRate); if (!(v >= 0 && v <= 0.5)) fail('Tax must be between 0 and 50%'); st.taxRate = Math.round(v * 10000) / 10000; }
         if (p.theme !== undefined) { if (!THEMES.includes(p.theme)) fail('Unknown theme'); st.theme = p.theme; }
         if (p.mode !== undefined) st.mode = p.mode === 'dark' ? 'dark' : 'light';
+        if (p.lockTables !== undefined) st.lockTables = !!p.lockTables;
         if (p.siteUrl !== undefined) { const v = clean(p.siteUrl, 200).replace(/\/+$/, ''); if (v && !/^https?:\/\/[^\s/]+/.test(v)) fail('The web address must start with https://'); st.siteUrl = v; }
         break;
       }
@@ -224,12 +231,12 @@
     if (actor.role === 'customer') {
       const t = table(s, actor.table);
       if (!t || t.key !== actor.key) return { error: 'This table code is out of date. Please scan the QR code on your table again.', settings: { ...s.settings } };
-      return { v: s.v, settings: { ...s.settings }, categories: s.categories, items: s.items, table: { n: t.n, session: t.session, calls: t.calls },
+      return { v: s.v, settings: { ...s.settings }, categories: s.categories, items: s.items, table: { n: t.n, session: t.session, calls: t.calls, open: !!t.open },
         orders: s.orders.filter((o) => o.table === t.n && o.session === t.session) };
     }
     const out = { v: s.v, settings: s.settings, categories: s.categories, items: s.items, orders: s.orders, sales: s.sales,
-      tables: s.tables.map((t) => (actor.role === 'owner' ? t : { n: t.n, session: t.session, calls: t.calls })) };
-    if (actor.role === 'owner') out.pins = s.pins;
+      tables: s.tables.map((t) => (actor.role === 'owner' ? t : { n: t.n, session: t.session, calls: t.calls, open: !!t.open })) };
+    if (actor.role === 'owner') { out.pins = s.pins; out.log = s.log || []; }
     if (actor.role === 'kitchen' || actor.role === 'waiter') out.sales = [];
     return out;
   }

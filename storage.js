@@ -1,8 +1,9 @@
 'use strict';
-// Where the restaurant's data is kept.
+// Where the data is kept. Every restaurant has its own record ("key" = its id); the list of
+// restaurants and the super admin account live in the record "platform".
 //  - PostgreSQL when DATABASE_URL is set (recommended for hosting).
 //  - Otherwise files in DATA_DIR (good for a computer in the restaurant).
-// Both stores keep: the live data, photos, daily restore points (30 days) and an archive of
+// Both keep: the live data, photos, daily restore points (30 days) and an archive of
 // orders and sales older than 35 days. A save either fully succeeds or changes nothing.
 const fs = require('fs');
 const path = require('path');
@@ -10,11 +11,18 @@ const path = require('path');
 const KEEP_DAYS = 30;
 const today = () => new Date().toISOString().slice(0, 10);
 class Conflict extends Error {}
+const okKey = (k) => { if (!/^[a-z0-9-]{1,40}$/.test(k)) throw new Error('Bad key'); return k; };
 
 /* ---------------- files ---------------- */
 function fileStore(dir) {
-  const IMG = path.join(dir, 'img'), FILE = path.join(dir, 'state.json'), BK = path.join(dir, 'backups'), AR = path.join(dir, 'archive');
-  for (const d of [IMG, BK, AR]) fs.mkdirSync(d, { recursive: true });
+  const IMG = path.join(dir, 'img');
+  fs.mkdirSync(IMG, { recursive: true });
+  const where = (key) => {
+    okKey(key);
+    const base = key === 'platform' ? path.join(dir, 'platform') : path.join(dir, 'restaurants', key);
+    return { file: path.join(base, 'state.json'), bk: path.join(base, 'backups'), ar: path.join(base, 'archive') };
+  };
+  const ensure = (w) => { for (const d of [w.bk, w.ar]) fs.mkdirSync(d, { recursive: true }); };
   // write to a temporary file, flush it to the disk, then swap it in: a crash or power cut leaves the old or the new file, never half of one
   function writeSafe(file, data) {
     const tmp = file + '.tmp';
@@ -24,46 +32,57 @@ function fileStore(dir) {
     try { const d = fs.openSync(path.dirname(file), 'r'); fs.fsyncSync(d); fs.closeSync(d); } catch { /* not supported on this system */ }
   }
   const appendSafe = (file, text) => { const fd = fs.openSync(file, 'a'); try { fs.writeSync(fd, text); fs.fsyncSync(fd); } finally { fs.closeSync(fd); } };
-  const snapName = (reason) => (reason === 'daily' ? `${today()}.json` : `${today()}-${reason}-${Date.now()}.json`);
   const MIME = { jpg: 'image/jpeg', png: 'image/png', webp: 'image/webp' };
-  let current = null;
+  const current = new Map();
+  function readOrRefuse(file, bk) {
+    if (!fs.existsSync(file)) {
+      if (fs.existsSync(bk) && fs.readdirSync(bk).some((f) => f.endsWith('.json'))) throw new Error(`${file} is missing, but restore points exist in ${bk}. Copy the newest one to ${file} and start again. Nothing was changed.`);
+      return null;
+    }
+    try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
+    catch { throw new Error(`${file} cannot be read. It was NOT replaced. Copy the newest file from ${bk} over it and start again.`); }
+  }
+  function readArchive(ar) {
+    const orders = new Map(), sales = new Map();
+    if (fs.existsSync(ar)) for (const n of fs.readdirSync(ar).sort()) {
+      for (const line of fs.readFileSync(path.join(ar, n), 'utf8').split('\n')) {
+        if (!line.trim()) continue;
+        try { const r = JSON.parse(line); (r.t === 'order' ? orders : sales).set(r.d.id, r.d); } catch { /* skip a torn last line */ }
+      }
+    }
+    return { orders: [...orders.values()], sales: [...sales.values()] };
+  }
   return {
     kind: 'file',
     label: `files in ${dir}`,
-    async load() {
-      if (!fs.existsSync(FILE)) {
-        if (fs.readdirSync(BK).some((f) => f.endsWith('.json'))) {
-          throw new Error(`${FILE} is missing, but restore points exist in ${BK}. Copy the newest one to ${FILE} and start again. Nothing was changed.`);
-        }
-        return null;
-      }
-      try { current = JSON.parse(fs.readFileSync(FILE, 'utf8')); return current; }
-      catch { throw new Error(`${FILE} cannot be read. It was NOT replaced. Copy the newest file from ${BK} over it and start again.`); }
-    },
-    async save(s, prevV, moved) {
-      if (current && prevV !== null && current.v !== prevV) throw new Conflict('changed elsewhere');
+    async load(key) { const w = where(key); const s = readOrRefuse(w.file, w.bk); if (s) current.set(key, s.v); return s; },
+    async save(key, s, prevV, moved) {
+      const w = where(key); ensure(w);
+      if (prevV === null ? fs.existsSync(w.file) : current.get(key) !== prevV) throw new Conflict('changed elsewhere');
       if (moved && (moved.orders.length || moved.sales.length)) {
-        const f = path.join(AR, `${today().slice(0, 7)}.jsonl`);
-        appendSafe(f, [...moved.orders.map((o) => JSON.stringify({ t: 'order', d: o })), ...moved.sales.map((x) => JSON.stringify({ t: 'sale', d: x }))].join('\n') + '\n');
+        appendSafe(path.join(w.ar, `${today().slice(0, 7)}.jsonl`), [...moved.orders.map((o) => JSON.stringify({ t: 'order', d: o })), ...moved.sales.map((x) => JSON.stringify({ t: 'sale', d: x }))].join('\n') + '\n');
       }
-      writeSafe(FILE, JSON.stringify(s));
-      current = s;
+      writeSafe(w.file, JSON.stringify(s));
+      current.set(key, s.v);
     },
-    async reload() { return this.load(); },
-    async snapshot(s, reason) {
-      const f = path.join(BK, snapName(reason));
+    async snapshot(key, s, reason) {
+      const w = where(key); ensure(w);
+      const f = path.join(w.bk, reason === 'daily' ? `${today()}.json` : `${today()}-${reason}-${Date.now()}.json`);
       if (reason === 'daily' && fs.existsSync(f)) return;
       writeSafe(f, JSON.stringify(s));
       const cut = Date.now() - KEEP_DAYS * 864e5;
-      for (const n of fs.readdirSync(BK)) { const p = path.join(BK, n); if (fs.statSync(p).mtimeMs < cut) fs.unlinkSync(p); }
+      for (const n of fs.readdirSync(w.bk)) { const p = path.join(w.bk, n); if (fs.statSync(p).mtimeMs < cut) fs.unlinkSync(p); }
     },
-    async snapshots() {
-      return fs.readdirSync(BK).filter((n) => n.endsWith('.json')).map((n) => ({ id: n, reason: n.includes('-before') ? 'Before a restore' : 'Daily', at: fs.statSync(path.join(BK, n)).mtimeMs })).sort((a, b) => b.at - a.at);
+    async snapshots(key) {
+      const w = where(key); if (!fs.existsSync(w.bk)) return [];
+      return fs.readdirSync(w.bk).filter((n) => n.endsWith('.json')).map((n) => ({ id: n, reason: n.includes('-before') ? 'Before a restore' : 'Daily', at: fs.statSync(path.join(w.bk, n)).mtimeMs })).sort((a, b) => b.at - a.at);
     },
-    async snapshot_get(id) {
-      if (!/^[\w.-]+\.json$/.test(id) || !fs.existsSync(path.join(BK, id))) return null;
-      return JSON.parse(fs.readFileSync(path.join(BK, id), 'utf8'));
+    async snapshotGet(key, id) {
+      const w = where(key);
+      if (!/^[\w.-]+\.json$/.test(id) || !fs.existsSync(path.join(w.bk, id))) return null;
+      return JSON.parse(fs.readFileSync(path.join(w.bk, id), 'utf8'));
     },
+    async archived(key) { return readArchive(where(key).ar); },
     async putPhoto(name, mime, buf) { writeSafe(path.join(IMG, name), buf); },
     async getPhoto(name) {
       const f = path.join(IMG, path.basename(name));
@@ -74,15 +93,21 @@ function fileStore(dir) {
       const cut = Date.now() - (KEEP_DAYS + 1) * 864e5; // photos stay while a restore point may still need them
       for (const n of fs.readdirSync(IMG)) { const p = path.join(IMG, n); if (!used.has(n) && fs.statSync(p).mtimeMs < cut) fs.unlinkSync(p); }
     },
-    async archived() {
-      const orders = new Map(), sales = new Map();
-      for (const n of fs.readdirSync(AR).sort()) {
-        for (const line of fs.readFileSync(path.join(AR, n), 'utf8').split('\n')) {
-          if (!line.trim()) continue;
-          try { const r = JSON.parse(line); (r.t === 'order' ? orders : sales).set(r.d.id, r.d); } catch { /* skip a torn last line */ }
-        }
-      }
-      return { orders: [...orders.values()], sales: [...sales.values()] };
+    // the single restaurant of earlier versions, to bring into the new layout
+    async legacy() {
+      const s = readOrRefuse(path.join(dir, 'state.json'), path.join(dir, 'backups'));
+      return s ? { state: s, archived: readArchive(path.join(dir, 'archive')) } : null;
+    },
+    async adoptLegacy(key) {
+      const from = path.join(dir, 'backups'), w = where(key); ensure(w);
+      if (fs.existsSync(from)) for (const n of fs.readdirSync(from)) if (!fs.existsSync(path.join(w.bk, n))) fs.copyFileSync(path.join(from, n), path.join(w.bk, n));
+    },
+    // permanently deletes one restaurant: its data, restore points and archive (and, for the restaurant
+    // brought over from the single-restaurant version, the old files too)
+    async drop(key, legacyToo) {
+      if (okKey(key) === 'platform') throw new Error('Bad key');
+      fs.rmSync(path.join(dir, 'restaurants', key), { recursive: true, force: true }); current.delete(key);
+      if (legacyToo) for (const n of ['state.json', 'state.json.tmp', 'backups', 'archive']) fs.rmSync(path.join(dir, n), { recursive: true, force: true });
     },
     async close() {}
   };
@@ -115,55 +140,79 @@ async function pgStore(url) {
       catch (e) { if (e instanceof Conflict || i >= 2 || !/ECONNRESET|ETIMEDOUT|terminat|Connection|timeout|EPIPE|57P01|08006|08003/i.test(e.message + (e.code || ''))) throw e; await new Promise((r) => setTimeout(r, 400 * (i + 1))); }
     }
   }
+  const exists = async (t) => (await q('SELECT to_regclass($1) AS t', [t])).rows[0].t !== null;
   await retry(() => q(`
-    CREATE TABLE IF NOT EXISTS rs_state (id int PRIMARY KEY, v bigint NOT NULL, data jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now());
+    CREATE TABLE IF NOT EXISTS rs_docs (key text PRIMARY KEY, v bigint NOT NULL, data jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now());
     CREATE TABLE IF NOT EXISTS rs_photos (name text PRIMARY KEY, mime text NOT NULL, data bytea NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
-    CREATE TABLE IF NOT EXISTS rs_snapshots (id bigserial PRIMARY KEY, reason text NOT NULL, taken_at timestamptz NOT NULL DEFAULT now(), data jsonb NOT NULL);
-    CREATE TABLE IF NOT EXISTS rs_archive_orders (id text PRIMARY KEY, at bigint NOT NULL, data jsonb NOT NULL);
-    CREATE TABLE IF NOT EXISTS rs_archive_sales (id text PRIMARY KEY, at bigint NOT NULL, data jsonb NOT NULL);`));
+    CREATE TABLE IF NOT EXISTS rs_snaps (id bigserial PRIMARY KEY, key text NOT NULL, reason text NOT NULL, taken_at timestamptz NOT NULL DEFAULT now(), data jsonb NOT NULL);
+    CREATE INDEX IF NOT EXISTS rs_snaps_key ON rs_snaps (key, taken_at);
+    CREATE TABLE IF NOT EXISTS rs_archive (key text NOT NULL, kind text NOT NULL, id text NOT NULL, at bigint NOT NULL, data jsonb NOT NULL, PRIMARY KEY (key, kind, id));`));
   return {
     kind: 'pg',
     label: `PostgreSQL database at ${u.hostname}`,
-    async load() { const r = await retry(() => q('SELECT data FROM rs_state WHERE id = 1')); return r.rows[0]?.data || null; },
-    async reload() { return this.load(); },
-    save(s, prevV, moved) {
+    async load(key) { const r = await retry(() => q('SELECT data FROM rs_docs WHERE key = $1', [okKey(key)])); return r.rows[0]?.data || null; },
+    save(key, s, prevV, moved) {
+      okKey(key);
       return retry(() => tx(async (c) => {
         if (prevV === null) {
-          const r = await c.query('INSERT INTO rs_state (id, v, data) VALUES (1, $1, $2) ON CONFLICT (id) DO NOTHING', [s.v, JSON.stringify(s)]);
+          const r = await c.query('INSERT INTO rs_docs (key, v, data) VALUES ($1, $2, $3) ON CONFLICT (key) DO NOTHING', [key, s.v, JSON.stringify(s)]);
           if (!r.rowCount) throw new Conflict('already exists');
         } else {
           // only replaces the version this server last saw: two servers can never overwrite each other
-          const r = await c.query('UPDATE rs_state SET v = $1, data = $2, updated_at = now() WHERE id = 1 AND v = $3', [s.v, JSON.stringify(s), prevV]);
+          const r = await c.query('UPDATE rs_docs SET v = $1, data = $2, updated_at = now() WHERE key = $3 AND v = $4', [s.v, JSON.stringify(s), key, prevV]);
           if (!r.rowCount) throw new Conflict('changed elsewhere');
         }
         if (moved) {
-          for (const o of moved.orders) await c.query('INSERT INTO rs_archive_orders (id, at, data) VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING', [o.id, o.at, JSON.stringify(o)]);
-          for (const x of moved.sales) await c.query('INSERT INTO rs_archive_sales (id, at, data) VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING', [x.id, x.at, JSON.stringify(x)]);
+          for (const o of moved.orders) await c.query(`INSERT INTO rs_archive (key, kind, id, at, data) VALUES ($1, 'order', $2, $3, $4) ON CONFLICT DO NOTHING`, [key, o.id, o.at, JSON.stringify(o)]);
+          for (const x of moved.sales) await c.query(`INSERT INTO rs_archive (key, kind, id, at, data) VALUES ($1, 'sale', $2, $3, $4) ON CONFLICT DO NOTHING`, [key, x.id, x.at, JSON.stringify(x)]);
         }
       }));
     },
-    async snapshot(s, reason) {
+    async snapshot(key, s, reason) {
+      okKey(key);
       await retry(() => tx(async (c) => {
-        if (reason === 'daily') await c.query(`INSERT INTO rs_snapshots (reason, data) SELECT 'daily', $1 WHERE NOT EXISTS (SELECT 1 FROM rs_snapshots WHERE reason = 'daily' AND taken_at::date = now()::date)`, [JSON.stringify(s)]);
-        else await c.query('INSERT INTO rs_snapshots (reason, data) VALUES ($1, $2)', [reason, JSON.stringify(s)]);
-        await c.query(`DELETE FROM rs_snapshots WHERE taken_at < now() - interval '${KEEP_DAYS} days'`);
+        if (reason === 'daily') await c.query(`INSERT INTO rs_snaps (key, reason, data) SELECT $1, 'daily', $2 WHERE NOT EXISTS (SELECT 1 FROM rs_snaps WHERE key = $1 AND reason = 'daily' AND taken_at::date = now()::date)`, [key, JSON.stringify(s)]);
+        else await c.query('INSERT INTO rs_snaps (key, reason, data) VALUES ($1, $2, $3)', [key, reason, JSON.stringify(s)]);
+        await c.query(`DELETE FROM rs_snaps WHERE key = $1 AND taken_at < now() - interval '${KEEP_DAYS} days'`, [key]);
       }));
     },
-    async snapshots() {
-      const r = await retry(() => q('SELECT id, reason, taken_at FROM rs_snapshots ORDER BY taken_at DESC'));
+    async snapshots(key) {
+      const r = await retry(() => q('SELECT id, reason, taken_at FROM rs_snaps WHERE key = $1 ORDER BY taken_at DESC', [okKey(key)]));
       return r.rows.map((x) => ({ id: String(x.id), reason: x.reason === 'daily' ? 'Daily' : 'Before a restore', at: new Date(x.taken_at).getTime() }));
     },
-    async snapshot_get(id) {
+    async snapshotGet(key, id) {
       if (!/^\d+$/.test(String(id))) return null;
-      const r = await retry(() => q('SELECT data FROM rs_snapshots WHERE id = $1', [id]));
+      const r = await retry(() => q('SELECT data FROM rs_snaps WHERE id = $1 AND key = $2', [id, okKey(key)]));
       return r.rows[0]?.data || null;
+    },
+    async archived(key) {
+      const r = await q('SELECT kind, data FROM rs_archive WHERE key = $1 ORDER BY at', [okKey(key)]);
+      return { orders: r.rows.filter((x) => x.kind === 'order').map((x) => x.data), sales: r.rows.filter((x) => x.kind === 'sale').map((x) => x.data) };
     },
     putPhoto(name, mime, buf) { return retry(() => q('INSERT INTO rs_photos (name, mime, data) VALUES ($1, $2, $3) ON CONFLICT (name) DO NOTHING', [name, mime, buf])); },
     async getPhoto(name) { const r = await retry(() => q('SELECT mime, data FROM rs_photos WHERE name = $1', [name])); return r.rows[0] ? { mime: r.rows[0].mime, buf: r.rows[0].data } : null; },
     sweepPhotos(used) { return retry(() => q(`DELETE FROM rs_photos WHERE NOT (name = ANY($1)) AND created_at < now() - interval '${KEEP_DAYS + 1} days'`, [[...used]])); },
-    async archived() {
-      const [o, s] = await Promise.all([q('SELECT data FROM rs_archive_orders ORDER BY at'), q('SELECT data FROM rs_archive_sales ORDER BY at')]);
-      return { orders: o.rows.map((r) => r.data), sales: s.rows.map((r) => r.data) };
+    // the single restaurant of earlier versions (tables rs_state, rs_snapshots, rs_archive_*), left in place untouched
+    async legacy() {
+      if (!(await exists('rs_state'))) return null;
+      const r = await q('SELECT data FROM rs_state WHERE id = 1');
+      if (!r.rows[0]) return null;
+      const archived = { orders: [], sales: [] };
+      if (await exists('rs_archive_orders')) archived.orders = (await q('SELECT data FROM rs_archive_orders ORDER BY at')).rows.map((x) => x.data);
+      if (await exists('rs_archive_sales')) archived.sales = (await q('SELECT data FROM rs_archive_sales ORDER BY at')).rows.map((x) => x.data);
+      return { state: r.rows[0].data, archived };
+    },
+    async adoptLegacy(key) {
+      if (await exists('rs_snapshots')) await q(`INSERT INTO rs_snaps (key, reason, taken_at, data) SELECT $1, reason, taken_at, data FROM rs_snapshots WHERE NOT EXISTS (SELECT 1 FROM rs_snaps WHERE key = $1)`, [okKey(key)]);
+    },
+    async drop(key, legacyToo) {
+      if (okKey(key) === 'platform') throw new Error('Bad key');
+      await retry(() => tx(async (c) => {
+        await c.query('DELETE FROM rs_docs WHERE key = $1', [key]);
+        await c.query('DELETE FROM rs_snaps WHERE key = $1', [key]);
+        await c.query('DELETE FROM rs_archive WHERE key = $1', [key]);
+        if (legacyToo) for (const t of ['rs_state', 'rs_snapshots', 'rs_archive_orders', 'rs_archive_sales']) await c.query(`DROP TABLE IF EXISTS ${t}`);
+      }));
     },
     close() { return pool.end(); }
   };

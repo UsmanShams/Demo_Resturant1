@@ -1,4 +1,5 @@
 /* Restaurant OS. Calm surfaces, one strong accent per theme, status colours that mean the same thing in every portal. */
+[hidden]{display:none!important}
 :root{--accent:#E4572E;--on-accent:#fff;--accent-soft:#FDE9E2;
   --bg:#F5F4F1;--surface:#FFFFFF;--surface2:#F0EEEA;--ink:#1B1916;--ink2:#4A4640;--mute:#7A746C;--line:#E6E2DC;
   --placed:#B45309;--placed-bg:#FEF3C7;--cooking:#C2410C;--cooking-bg:#FFEDD5;--ready:#15803D;--ready-bg:#DCFCE7;
@@ -243,3 +244,43 @@ html{touch-action:manipulation}.pad button{touch-action:manipulation;-webkit-use
 }
 @media(max-width:640px){.bar{backdrop-filter:none;-webkit-backdrop-filter:none;background:var(--surface)}}
 @media(max-width:640px){.df #paym{flex:1 1 100%}}
+/* logos */
+.mark.logo{background:#fff;padding:3px;overflow:hidden;border:1px solid var(--line)}
+.mark.logo img{width:100%;height:100%;object-fit:contain;border-radius:8px}
+.mark .i{width:22px;height:22px}
+.mark.big{width:52px;height:52px;border-radius:14px;font-size:22px}
+.mark.xl{width:92px;height:92px;border-radius:22px;font-size:36px}
+/* sign in and setup */
+.auth{max-width:420px;margin:clamp(24px,8vh,80px) auto;padding:0 16px}
+.authcard{background:var(--surface);border:1px solid var(--line);border-radius:22px;padding:26px 22px;box-shadow:var(--shadow)}
+.authcard h1{font-size:28px;letter-spacing:-.02em;margin:0}
+.authcard .pi{width:56px;height:56px;border-radius:16px;margin-bottom:14px;background:var(--accent);color:var(--on-accent);display:grid;place-items:center}.authcard .pi svg{width:28px;height:28px}
+.authcard .err{min-height:20px;margin:0 0 10px}
+.demo-cred{margin-top:16px;padding:14px 16px;border-radius:16px;background:var(--surface2);display:flex;flex-direction:column;gap:4px;font-size:14px;color:var(--ink2)}
+.demo-cred code,.rdl code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.92em;background:var(--surface2);padding:1px 6px;border-radius:6px}
+.demo-cred code{background:var(--surface)}
+.landtop{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:26px;flex-wrap:wrap}
+/* super admin */
+.rtools{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:6px 0 16px}.rtools .in{flex:1;min-width:200px;max-width:380px}
+.rcards{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:16px}
+.rcard{background:var(--surface);border:1px solid var(--line);border-radius:20px;padding:18px;box-shadow:var(--shadow);display:flex;flex-direction:column;min-width:0}
+.rcard.dim{opacity:.78}
+.rtop{display:flex;gap:12px;align-items:center}.rtop .tx{flex:1;min-width:0}.rtop .tx b{display:block;font-size:18px;line-height:1.2;overflow-wrap:anywhere}
+.rdl{margin:12px 0 0;display:grid;gap:4px;font-size:14px}.rdl div{display:grid;grid-template-columns:86px 1fr;gap:8px}.rdl dt{color:var(--mute);font-weight:600}.rdl dd{margin:0;overflow-wrap:anywhere}.rdl a{color:inherit}
+.rstats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:14px}
+.rstats div{background:var(--surface2);border-radius:12px;padding:8px 10px;min-width:0}.rstats small{display:block;color:var(--mute);font-weight:600;font-size:12px}.rstats b{font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block}
+.spark{display:flex;gap:4px;align-items:flex-end;height:38px;margin-top:12px}.spark i{flex:1;background:var(--accent-soft);border-radius:4px 4px 2px 2px}.spark i.today{background:var(--accent)}
+.rcard .acts{display:flex;gap:8px;flex-wrap:wrap;margin-top:auto;padding-top:14px}
+.btn.dangerT{color:var(--alert)}
+.fsec{font-size:15px;margin:16px 0 8px;color:var(--ink2)}
+.f2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:640px){.f2{grid-template-columns:1fr;gap:0}.rcards{grid-template-columns:1fr}.rstats{grid-template-columns:repeat(2,1fr)}.rtools .in{max-width:none}}
+.rcard[hidden]{display:none}
+.authcard .err:empty{display:none}
+.chip.open{background:var(--dining-bg);color:var(--dining)}.tbl.open{border-top-color:var(--dining)}
+.loglist{display:flex;flex-direction:column}
+.logrow{display:grid;grid-template-columns:130px 110px 1fr;gap:10px;padding:9px 4px;border-bottom:1px solid var(--line);font-size:14px;align-items:baseline}.logrow:last-child{border:0}
+.logrow.bad span:last-child{color:var(--alert)}
+@media(max-width:640px){.logrow{grid-template-columns:1fr;gap:2px}}
+.tfqr{width:200px;margin:8px auto}.tfqr svg{width:100%;height:auto;display:block}
+.steps{margin:6px 0;padding-left:20px}

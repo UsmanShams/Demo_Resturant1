@@ -1,7 +1,42 @@
-# Restaurant QR Ordering System
+# Restaurant QR Ordering Platform
 
-Four staff portals (Owner, Reception, Kitchen, Waiter) plus a guest menu that opens when a guest scans the QR code on their table.
-Default PINs: owner 1111, reception 2222, kitchen 3333, waiter 4444. Change them in Owner > Settings.
+A super admin registers restaurants. Each restaurant gets its own sign-in, its own four staff portals
+(Owner, Reception, Kitchen, Waiter), its own menu, tables, QR codes and data, plus a guest menu that opens
+when a guest scans the QR code on a table.
+
+## Signing in
+- The site opens on a sign-in page. The super admin and every restaurant sign in there with a username and password.
+- First start: the server log prints a one-time **setup code**. Open the site, enter the code and choose the
+  super admin's username and password (at least 10 characters). On Render the log is in the service's **Logs** tab.
+  Instead, you can set `SUPERADMIN_USERNAME` and `SUPERADMIN_PASSWORD` as environment variables before the first start.
+- Super admin portal: a dashboard of all restaurants (sales today, 7 and 30 days, orders, live orders, tables in use,
+  best seller, contact details), and buttons to register a restaurant (details, logo, username, password, number of tables),
+  edit it, reset its password, pause its access, or remove it (removed restaurants can be restored).
+- A restaurant signs in, chooses a portal, and enters that portal's PIN. The PIN is asked every time a portal is opened.
+  Starting PINs: owner 1111, reception 2222, kitchen 3333, waiter 4444. Change them in Owner > Settings.
+- Pausing a restaurant or changing its password signs its staff out at once. Guests of a paused restaurant cannot order.
+- Upgrading from the single-restaurant version: the existing restaurant, its data and its printed QR codes are kept.
+  It appears in the super admin portal as the first restaurant: edit it to give it a username and password.
+
+## Security
+- Passwords are stored only as scrambled hashes (scrypt). Sign-ins are signed passes that cannot be forged, and each
+  restaurant can only ever reach its own data, backups and restore points.
+- Wrong passwords, PINs and codes: 8 tries per device, then a 2-minute wait; and 20 tries per account from anywhere
+  together, then a 10-minute wait that doubles each time (up to 2 hours). Devices already signed in keep working.
+- Two-step sign-in for the super admin (Account > Turn on): signing in also needs a 6-digit code from an
+  authenticator app such as Google Authenticator or Microsoft Authenticator.
+- "Keep me signed in on this device" is off by default: the sign-in then ends when the browser closes (or after 12 hours).
+  Owner > Settings > "Sign out every device" ends every sign-in of the restaurant at once.
+- Owner > Settings > "Staff open each table before guests can order": a photo of a QR code taken earlier cannot be used
+  to order from elsewhere. A table also accepts at most 3 orders waiting for confirmation.
+- Activity logs: Owner > Activity (sign-ins, wrong PINs and passwords, menu, price, PIN and table changes, payments,
+  backups and restores) and Super admin > Activity (sign-ins and every change to restaurants).
+- Backup files contain no PINs. Restoring one keeps the PINs in use.
+- Super admin > Removed > "Delete forever" permanently deletes a removed restaurant and all its data.
+- Lost super admin password or phone: in Render > Environment add `SUPERADMIN_RESET=yes`, `SUPERADMIN_USERNAME` and
+  `SUPERADMIN_PASSWORD` (at least 10 characters), and let the service restart. Sign in with them (two-step sign-in is now off),
+  then delete those three settings straight away.
+- Also: use strong, unique passwords, change the starting PINs, and turn on two-step sign-in for your Render, Neon and GitHub accounts.
 
 ## How it works
 1. Owner > Menu: add categories (Starters, Drinks, ...) and items with photos.
@@ -9,6 +44,7 @@ Default PINs: owner 1111, reception 2222, kitchen 3333, waiter 4444. Change them
 3. A guest scans the code, orders and follows the order live. They can call a waiter or ask for the bill.
 4. Reception confirms the order (the bell rings until they do) and it goes to the Kitchen as "Cooking".
 5. The Kitchen rings for each new ticket, then taps "Food is ready". The Waiter portal is alerted and serves it.
+   The Waiter portal also rings when a guest calls a waiter or asks for the bill, until someone answers.
 6. Reception closes the table when the guests pay. Sales and top sellers show on the Owner dashboard.
 
 ## Where the data is kept
@@ -33,9 +69,10 @@ Protection in both cases:
    - Start command: `node server.js`
    - Instance type: Free
    - Environment: add `DATABASE_URL` with the Neon connection string. Never put it in the code.
-4. Render gives an address like https://restaurant-system-xxxx.onrender.com. Open it, log in as Owner,
-   check Settings > Data safety says "Saved in a database", then change the PINs.
-5. Put the address in Settings > "Web address for QR codes" and print the QR codes.
+4. Render gives an address like https://restaurant-system-xxxx.onrender.com. Open it: the first time it asks for
+   the setup code from Render's Logs tab and creates the super admin.
+5. In the super admin portal, register each restaurant. The restaurant signs in, opens Owner, checks
+   Settings > Data safety says "Saved in a database", changes the PINs, and prints the QR codes from Tables & QR.
 
 Free plan notes: the Render app sleeps after 15 minutes without visitors and takes up to a minute to wake.
 The data is safe while it sleeps, because it lives in the database.

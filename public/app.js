@@ -50,65 +50,106 @@ const since = (t, fmt = 'ago') => `<span data-since="${t}" data-fmt="${fmt}">${f
 const startOfDay = (t = Date.now()) => { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime(); };
 const total = (o) => E.orderTotal(o);
 const when = (o, st) => (o.history.find((h) => h.s === st) || {}).at;
+const mark = (st, cls = 'mark') => (st?.logo ? `<div class="${cls} logo"><img src="${esc(st.logo)}" alt=""></div>` : `<div class="${cls}">${esc((st?.name || 'R').trim()[0]?.toUpperCase() || 'R')}</div>`);
 const thumb = (it, cls = 'thumb') => `<div class="${cls}">${it.img ? `<img src="${esc(it.img)}" alt="">` : esc((it.name || '?').trim()[0]?.toUpperCase() || '?')}</div>`;
 
 /* ================= backend: server or in-browser demo ================= */
 function ServerBackend() {
   const toks = {}, tok = (r) => toks[r] || '';
   for (const r of Object.keys(ROLE)) LS.del('rt_tok_' + r); // drop logins remembered by older versions
-  async function post(url, body, token) {
-    const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) }, body: JSON.stringify(body) });
+  // the restaurant's sign-in is remembered on this device; the super admin's only until the tab is closed
+  // "keep me signed in" keeps the restaurant's sign-in on this device; otherwise it ends when the browser closes
+  const SS = { get() { try { return JSON.parse(sessionStorage.getItem('rt_account') || 'null'); } catch { return null; } }, set(v) { try { if (v) sessionStorage.setItem('rt_account', JSON.stringify(v)); else sessionStorage.removeItem('rt_account'); } catch { /* storage off */ } } };
+  let acct = LS.get('rt_account', null) || SS.get();
+  let admin = ''; try { admin = sessionStorage.getItem('rt_admin') || ''; } catch { /* storage off */ }
+  const setAdmin = (t) => { admin = t || ''; try { if (t) sessionStorage.setItem('rt_admin', t); else sessionStorage.removeItem('rt_admin'); } catch { /* storage off */ } };
+  const setAcct = (a) => { acct = a; LS.del('rt_account'); SS.set(null); if (a?.remember) LS.set('rt_account', a); else if (a) SS.set(a); };
+  async function call(method, url, body, token) {
+    const r = await fetch(url, { method, headers: { ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...(token ? { Authorization: 'Bearer ' + token } : {}) }, body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body) });
     const j = await r.json().catch(() => ({}));
-    if (!r.ok) { const e = new Error(j.error || 'Something went wrong. Check the connection and try again.'); e.auth = r.status === 401; throw e; }
+    if (!r.ok) { const e = new Error(j.error || 'Something went wrong. Check the connection and try again.'); e.auth = r.status === 401; e.code = j.code; e.status = r.status; throw e; }
     return j;
   }
+  const post = (url, body, token) => call('POST', url, body, token);
+  const adminCall = async (method, url, body) => {
+    try { return await call(method, url, body, admin); }
+    catch (e) { if (e.auth) { setAdmin(''); e.signin = true; } throw e; }
+  };
+  const ownerGet = async (url) => {
+    const r = await fetch(url, { headers: { Authorization: 'Bearer ' + tok('owner') } });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'Could not load');
+    return r;
+  };
   return {
     mode: 'server',
+    async session() {
+      try {
+        if (admin) { const j = await call('GET', '/api/session', undefined, admin); if (j.kind === 'admin') return j; setAdmin(''); }
+        if (acct) { const j = await call('GET', '/api/session', undefined, acct.token); if (j.kind === 'account') { setAcct({ ...acct, ...j }); return { ...acct }; } setAcct(null); }
+        return null;
+      } catch { return admin ? { kind: 'admin' } : acct ? { kind: 'account', ...acct } : null; } // offline: keep what this device remembers
+    },
+    async setup(code, username, password) { const j = await post('/api/setup', { code, username, password }); setAcct(null); setAdmin(j.token); },
+    async signin(username, password, remember, code) {
+      const j = await post('/api/signin', { username, password, remember, code });
+      if (j.kind === '2fa') return '2fa';
+      if (j.kind === 'admin') { setAcct(null); setAdmin(j.token); } else { setAdmin(''); setAcct({ kind: 'account', token: j.token, tenant: j.tenant, name: j.name, logo: j.logo, guestPath: j.guestPath, remember: !!j.remember }); }
+      return j.kind;
+    },
+    signout() { setAdmin(''); setAcct(null); for (const r of Object.keys(toks)) delete toks[r]; },
     hasSession: (r) => !!tok(r),
-    async login(role, pin) { const j = await post('/api/login', { role, pin }); toks[role] = j.token; },
-    async logout(role) { const t = tok(role); delete toks[role]; if (t) await post('/api/logout', {}, t).catch(() => {}); },
-    async publicInfo() { const r = await fetch('/api/public'); return r.json(); },
+    async login(role, pin) {
+      try { const j = await post('/api/login', { role, pin }, acct?.token); toks[role] = j.token; }
+      catch (e) { if (e.code === 'signin') { setAcct(null); e.signin = true; } throw e; }
+    },
+    async logout(role) { delete toks[role]; },
+    async publicInfo(tenant) { const r = await fetch('/api/public' + (tenant ? '?r=' + encodeURIComponent(tenant) : '')); return r.json(); },
     connect(actor, onState, onStatus, onAuth) {
-      const q = actor.role === 'customer' ? `table=${actor.table}&key=${encodeURIComponent(actor.key)}` : `token=${encodeURIComponent(tok(actor.role))}`;
+      const q = actor.role === 'customer' ? `r=${encodeURIComponent(actor.r || '')}&table=${actor.table}&key=${encodeURIComponent(actor.key)}` : `token=${encodeURIComponent(tok(actor.role))}`;
       const es = new EventSource('/api/stream?' + q);
       es.onopen = () => onStatus(true);
       es.onmessage = (e) => { onStatus(true); onState(JSON.parse(e.data)); };
       es.onerror = async () => {
         onStatus(false);
-        if (actor.role === 'customer') return;
         const ac = new AbortController();
-        try { const r = await fetch('/api/stream?' + q, { signal: ac.signal }); ac.abort(); if (r.status === 401) { es.close(); delete toks[actor.role]; onAuth(); } } catch { /* offline: EventSource retries */ }
+        try {
+          const r = await fetch('/api/stream?' + q, { signal: ac.signal });
+          if (r.status === 401 && actor.role !== 'customer') { es.close(); delete toks[actor.role]; onAuth(); }
+          else if (r.status === 404 && actor.role === 'customer') { es.close(); onState({ error: (await r.json().catch(() => ({}))).error || 'This restaurant was not found.', settings: S?.settings }); }
+          else ac.abort();
+        } catch { /* offline: EventSource retries */ }
       };
       return () => es.close();
     },
     act(actor, type, p) {
       const body = { type, p };
-      if (actor.role === 'customer') { body.table = actor.table; body.key = actor.key; }
+      if (actor.role === 'customer') { body.r = actor.r || ''; body.table = actor.table; body.key = actor.key; }
       return post('/api/act', body, actor.role === 'customer' ? '' : tok(actor.role)).then((j) => j.result);
     },
     async backup() {
-      const r = await fetch('/api/backup', { headers: { Authorization: 'Bearer ' + tok('owner') } });
-      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'Backup failed');
+      const r = await ownerGet('/api/backup');
       const url = URL.createObjectURL(await r.blob()), a = document.createElement('a');
       a.href = url; a.download = `restaurant-backup-${new Date().toISOString().slice(0, 10)}.json`; document.body.append(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 5000);
     },
-    async storageInfo() {
-      const r = await fetch('/api/storage', { headers: { Authorization: 'Bearer ' + tok('owner') } });
-      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'Could not load');
-      return r.json();
-    },
-    async restorePoint(id) {
-      const r = await fetch('/api/restore-point', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + tok('owner') }, body: JSON.stringify({ id }) });
-      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'Restore failed');
-    },
-    async restore(text) {
-      const r = await fetch('/api/restore', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + tok('owner') }, body: text });
-      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'Restore failed');
-    },
-    guestUrl(t) { return `${S.settings.siteUrl || location.origin}/t/${t.n}?k=${t.key}`; },
-    guestLink(t) { return `/t/${t.n}?k=${t.key}`; },
-    canPrint: true
+    async storageInfo() { return (await ownerGet('/api/storage')).json(); },
+    async restorePoint(id) { await post('/api/restore-point', { id }, tok('owner')); },
+    async restore(text) { await post('/api/restore', text, tok('owner')); },
+    async signoutAll() { await post('/api/owner/signout-all', {}, tok('owner')); },
+    guestUrl(t) { return `${S.settings.siteUrl || location.origin}${acct?.guestPath || '/t/'}${t.n}?k=${t.key}`; },
+    guestLink(t) { return `${acct?.guestPath || '/t/'}${t.n}?k=${t.key}`; },
+    canPrint: true,
+    // super admin
+    overview() { return adminCall('GET', '/api/admin/overview?tz=' + new Date().getTimezoneOffset()); },
+    createRestaurant(p) { return adminCall('POST', '/api/admin/restaurant', p); },
+    updateRestaurant(p) { return adminCall('POST', '/api/admin/restaurant/update', p); },
+    async adminAccount(p) { const j = await adminCall('POST', '/api/admin/account', p); setAdmin(j.token); },
+    purgeRestaurant(p) { return adminCall('POST', '/api/admin/restaurant/purge', p); },
+    twofaStart() { return adminCall('POST', '/api/admin/2fa/start', {}); },
+    async twofaSet(p) { const j = await adminCall('POST', '/api/admin/2fa', p); setAdmin(j.token); },
+    has2fa: true,
+    adminGuestLink(r) { return r.firstTable ? `${r.guestPath}${r.firstTable.n}?k=${r.firstTable.key}` : ''; },
+    signinUrl() { return location.origin; }
   };
 }
 const B = window.LocalBackend || ServerBackend();
@@ -132,53 +173,72 @@ function play(kind) {
 const audioLocked = () => !actx || actx.state !== 'running';
 
 /* ================= routing & connection ================= */
-let route = null, actor = null, stop = null, online = true, fresh = new Set();
-const ui = { ownerRange: 'today', ownerCat: null, orderFilter: 'all', gtab: 'menu' };
+let route = null, actor = null, stop = null, online = true, fresh = new Set(), sess = null, navN = 0;
+const ui = { ownerRange: 'today', ownerCat: null, orderFilter: 'all', gtab: 'menu', rfilter: 'all' };
 function parseRoute() {
   const h = decodeURIComponent(location.hash.slice(1));
   let m = h.match(/^table-(\d+)-([a-z0-9]+)$/);
-  if (m) return { view: 'guest', table: +m[1], key: m[2] };
-  m = location.pathname.match(/^\/t\/(\d+)$/);
-  if (m) { const k = new URLSearchParams(location.search).get('k'); if (k) return { view: 'guest', table: +m[1], key: k }; }
-  m = h.match(/^(owner|reception|kitchen|waiter)(?:-(\w+))?$/);
+  if (m) return { view: 'guest', r: '', table: +m[1], key: m[2] };
+  m = h.match(/^g\/([a-z0-9-]+)\/(\d+)\/([a-z0-9]+)$/);
+  if (m) return { view: 'guest', r: m[1], table: +m[2], key: m[3] };
+  m = location.pathname.match(/^(?:\/r\/([a-z0-9-]+))?\/t\/(\d+)$/);
+  if (m) { const k = new URLSearchParams(location.search).get('k'); if (k) return { view: 'guest', r: m[1] || '', table: +m[2], key: k }; }
+  m = h.match(/^(owner|reception|kitchen|waiter|admin)(?:-(\w+))?$/);
   if (m) return { view: m[1], tab: m[2] || '' };
   return { view: 'home' };
 }
 function theme(st) {
-  if (!st) return;
-  document.documentElement.dataset.theme = st.theme || 'ember';
-  document.documentElement.dataset.mode = st.mode || 'light';
+  document.documentElement.dataset.theme = st?.theme || 'ember';
+  document.documentElement.dataset.mode = st?.mode || 'light';
 }
 async function go() {
-  const prev = route;
+  const prev = route, my = ++navN;
   route = parseRoute();
-  const sameConn = prev && actor && ((route.view === 'guest' && actor.role === 'customer' && actor.table === route.table && actor.key === route.key) || (route.view === actor.role));
+  const sameConn = prev && actor && ((route.view === 'guest' && actor.role === 'customer' && actor.table === route.table && actor.key === route.key && actor.r === route.r) || (route.view === actor.role));
   if (sameConn && S) { render(); window.scrollTo(0, 0); return; }
   if (stop) { stop(); stop = null; }
   if (loginOff) loginOff();
   // leaving a staff portal logs it out, so entering it again always asks for the PIN
   if (prev && ROLE[prev.view] && prev.view !== route.view) B.logout(prev.view);
-  S = null; actor = null; closeModal();
-  if (route.view === 'home') {
-    try { const info = await B.publicInfo(); theme(info.settings); S = { settings: info.settings, links: info.links }; } catch { /* offline */ }
-    render(); return;
+  S = null; actor = null; AD = null; closeModal();
+  document.body.classList.remove('has-cart');
+  if (route.view === 'guest') { actor = { role: 'customer', r: route.r, table: route.table, key: route.key }; return connectNow(); }
+  if (!(prev && prev.view === route.view)) $('#app').innerHTML = '<p class="empty" style="margin:60px auto;max-width:300px;border:0">Loading…</p>';
+  sess = await B.session();
+  if (my !== navN) return;
+  if (route.view === 'admin') {
+    if (sess?.kind !== 'admin') { location.replace('#'); return; }
+    theme(null); return loadAdmin();
   }
-  if (route.view === 'guest') actor = { role: 'customer', table: route.table, key: route.key };
-  else if (!B.hasSession(route.view)) {
-    try { const info = await B.publicInfo(); theme(info.settings); S = { settings: info.settings }; } catch { /* offline */ }
+  if (route.view === 'home') {
+    if (sess?.kind === 'admin') { location.replace('#admin'); return; }
+    let info = null; try { info = await B.publicInfo(sess?.kind === 'account' ? sess.tenant : ''); } catch { /* offline */ }
+    if (my !== navN) return;
+    if (sess?.kind === 'account') { theme(info?.settings); S = { settings: info?.settings || { name: sess.name, logo: sess.logo } }; return renderChooser(); }
+    theme(null); return info?.setup ? renderSetup() : renderSignin();
+  }
+  // a staff portal: the restaurant signs in first, then each portal asks for its PIN
+  if (sess?.kind !== 'account') { location.replace('#'); return; }
+  if (!B.hasSession(route.view)) {
+    try { const info = await B.publicInfo(sess.tenant); theme(info.settings); S = { settings: info.settings }; } catch { S = { settings: { name: sess.name, logo: sess.logo } }; }
+    if (my !== navN) return;
     renderLogin(route.view); return;
-  } else actor = { role: route.view };
+  }
+  actor = { role: route.view };
+  connectNow();
+}
+function connectNow() {
   $('#app').innerHTML = '<p class="empty" style="margin:60px auto;max-width:300px;border:0">Connecting…</p>';
   const mine = actor;
   stop = B.connect(actor, (st) => { if (actor !== mine) return; const old = S; S = st; theme(S.settings); alerts(old, S); render(); },
     (ok) => { if (online !== ok) { online = ok; const l = $('.live'); if (l) { l.className = 'live' + (ok ? '' : ' off'); l.textContent = ok ? 'Live' : 'Reconnecting'; } } },
-    () => { toast('Please log in again'); go(); });
+    () => { if (actor !== mine) return; actor = null; toast('Please log in again'); go(); });
 }
 window.addEventListener('hashchange', go);
 
 /* ================= alerts ================= */
 function alerts(a, b) {
-  if (!a || !b || !b.orders || !route) return;
+  if (!a?.orders || !b?.orders || !route) return;
   const before = new Map(a.orders.map((o) => [o.id, o.status]));
   const changed = (st) => b.orders.filter((o) => o.status === st && before.get(o.id) !== st);
   const v = route.view;
@@ -192,7 +252,7 @@ function alerts(a, b) {
     const old = new Set(a.tables.flatMap((t) => t.calls.map((c) => c.id)));
     for (const t of b.tables) for (const c of t.calls) if (!old.has(c.id)) {
       if (c.type === 'waiter' && v === 'waiter') toast(`Table ${t.n} needs a waiter`);
-      if (c.type === 'bill') { toast(`Table ${t.n} asks for the bill`); if (v === 'reception') play('bill'); }
+      if (c.type === 'bill') { toast(`Table ${t.n} asks for the bill`); play('bill'); }
     }
   }
   if (v === 'guest') {
@@ -211,7 +271,7 @@ document.addEventListener('pointerdown', () => { if (route?.view === 'kitchen' &
 function ringing() {
   if (!S?.orders || !route) return '';
   const v = route.view;
-  if (v === 'waiter' && S.tables.some((t) => t.calls.some((c) => c.type === 'waiter' && !c.ack))) return 'waiter';
+  if (v === 'waiter' && S.tables.some((t) => t.calls.some((c) => !c.ack))) return 'waiter';
   if (v === 'reception' && S.orders.some((o) => o.status === 'placed')) return 'order';
   if (v === 'kitchen' && unseen().length) return 'ticket';
   return '';
@@ -225,15 +285,16 @@ setInterval(() => {
 /* ================= actions ================= */
 async function act(type, p, okMsg) {
   try { const r = await B.act(actor, type, p); if (okMsg) toast(okMsg); return r ?? true; }
-  catch (e) { toast(e.message, true); if (e.auth) go(); return null; }
+  catch (e) { toast(e.message, true); if (e.auth && actor?.role !== 'customer') { B.logout(route.view); actor = null; go(); } return null; }
 }
 
 /* ================= rendering ================= */
 function render() {
   if (!route) return;
-  if (route.view === 'home') return renderHome();
+  if (route.view === 'home') return;
+  if (route.view === 'admin') return renderAdmin();
   if (!S) return;
-  if (S.error) { $('#app').innerHTML = `<div class="login"><div class="pi">${I.qr}</div><h1>Please scan again</h1><p class="mute">${esc(S.error)}</p></div>`; return; }
+  if (S.error) { $('#app').innerHTML = `<div class="login">${S.settings?.name ? `<div class="brand" style="justify-content:center;margin-bottom:18px">${mark(S.settings)}<b>${esc(S.settings.name)}</b></div>` : `<div class="pi">${I.qr}</div>`}<h1>Please scan again</h1><p class="mute">${esc(S.error)}</p></div>`; return; }
   document.title = `${S.settings.name}${route.view === 'guest' ? '' : ' · ' + ROLE[route.view]}`;
   // keep anything typed into a form that has not been saved yet
   const keep = {};
@@ -248,17 +309,42 @@ function render() {
 }
 document.addEventListener('input', (e) => { if (e.target.closest('#main')) e.target.dataset.touched = '1'; });
 
-/* ---------- home ---------- */
-function renderHome() {
-  const st = S?.settings || { name: 'Restaurant' };
+/* ---------- sign in, first-time setup, portal chooser ---------- */
+const demoHint = () => (B.mode === 'local' ? `<div class="demo-cred"><b>Demo sign-ins</b><span>Super admin: <code>admin</code> / <code>admin123</code></span><span>Restaurant: <code>crunch</code> / <code>crunch123</code></span><span>Portal PINs: owner 1111 · reception 2222 · kitchen 3333 · waiter 4444</span></div>` : '');
+function renderSignin(err) {
+  document.title = 'Sign in';
+  $('#app').innerHTML = `<div class="auth"><div class="authcard"><div class="pi">${I.owner}</div><h1>Sign in</h1>
+    <p class="mute" style="margin:6px 0 20px">Restaurants sign in with the username and password they were given. The super admin signs in here too.</p>
+    <form data-f="signin" autocomplete="on"><label class="field"><span>Username</span><input class="in" id="si-user" autocomplete="username" autocapitalize="none" spellcheck="false" required></label>
+    <label class="field"><span>Password</span><input class="in" id="si-pass" type="password" autocomplete="current-password" required></label>
+    <div class="field" id="si-2fa" hidden><span>Code from your authenticator app</span><input class="in num" id="si-code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}"></div>
+    <label class="check"><input type="checkbox" id="si-keep"> Keep me signed in on this device</label>
+    <p class="hint" style="margin:-4px 0 10px">Only on the restaurant's own phones, tablets and computers. Otherwise the sign-in ends when the browser is closed.</p>
+    <p class="err" id="si-err" role="alert">${esc(err || '')}</p><button class="btn big wide">Sign in</button></form></div>
+    ${demoHint()}<p class="hint" style="text-align:center;margin-top:18px">Guests: scan the QR code on your table to see the menu and order.</p></div>`;
+  $('#si-user').focus();
+}
+function renderSetup() {
+  document.title = 'First-time setup';
+  $('#app').innerHTML = `<div class="auth"><div class="authcard"><div class="pi">${I.gear}</div><h1>First-time setup</h1>
+    <p class="mute" style="margin:6px 0 20px">Create the super admin account. It registers restaurants and sees all of them. The setup code is printed in the server log (on Render: the Logs tab).</p>
+    <form data-f="setup"><label class="field"><span>Setup code</span><input class="in" id="su-code" autocapitalize="characters" autocomplete="off" spellcheck="false" required></label>
+    <label class="field"><span>Super admin username</span><input class="in" id="su-user" autocomplete="username" autocapitalize="none" spellcheck="false" required minlength="3" maxlength="30"></label>
+    <label class="field"><span>Password (at least 10 characters)</span><input class="in" id="su-pass" type="password" autocomplete="new-password" required minlength="10"></label>
+    <label class="field"><span>Type the password again</span><input class="in" id="su-pass2" type="password" autocomplete="new-password" required></label>
+    <p class="err" id="su-err" role="alert"></p><button class="btn big wide">Create super admin</button></form></div></div>`;
+  $('#su-code').focus();
+}
+function renderChooser() {
+  const st = S.settings;
   document.title = st.name;
   const card = (r, d) => `<a class="portal" href="#${r}"><div class="pi">${I[r]}</div><b>${ROLE[r]}</b><span>${d}</span></a>`;
-  $('#app').innerHTML = `<div class="land"><div class="brand" style="margin-bottom:26px"><div class="mark">${esc(st.name[0] || 'R')}</div><b style="font-size:18px">${esc(st.name)}</b></div>
-    <h1>Every table, every order, live.</h1>
-    <p class="lead">Guests scan the QR code on their table to order. Reception confirms, the kitchen cooks, waiters serve, and the owner sees it all.</p>
-    <div class="portals">${card('owner', 'Menu, tables and QR codes, theme, sales and best sellers')}${card('reception', 'Confirm new orders, watch tables, take payment')}${card('kitchen', 'Cooking tickets with timers, mark food ready')}${card('waiter', 'Calls from tables, food ready to serve')}</div>
-    ${S?.links?.length ? `<div class="guests"><h2 style="font-size:20px">Try it as a guest</h2><p class="mute" style="margin:4px 0 0">Each button opens what a guest sees after scanning that table's QR code.</p><div class="row">${S.links.map((t) => `<a class="btn soft" href="#table-${t.n}-${esc(t.key)}">Table ${t.n}</a>`).join('')}</div>
-      <p class="hint" style="margin-top:14px">Demo PINs: owner 1111 · reception 2222 · kitchen 3333 · waiter 4444</p></div>` : '<p class="hint" style="margin-top:22px">Guests: scan the QR code on your table.</p>'}</div>`;
+  $('#app').innerHTML = `<div class="land"><div class="landtop"><div class="brand">${mark(st)}<b style="font-size:18px">${esc(st.name)}</b></div><button class="btn soft s" data-a="signout">${I.out} Sign out</button></div>
+    <h1>Choose a portal</h1>
+    <p class="lead">Each portal asks for its own PIN every time it is opened.</p>
+    <div class="portals">${card('owner', 'Menu, tables and QR codes, theme, sales and best sellers')}${card('reception', 'Confirm new orders, watch tables, take payment')}${card('kitchen', 'Cooking tickets with timers, mark food ready')}${card('waiter', 'Calls and bill requests from tables, food ready to serve')}</div>
+    ${B.mode === 'local' ? `<div class="guests"><h2 style="font-size:20px">Try it as a guest</h2><p class="mute" style="margin:4px 0 0">Each button opens what a guest sees after scanning that table's QR code.</p><div class="row">${B.links().map((t) => `<a class="btn soft" href="${esc(B.guestLink(t))}">Table ${t.n}</a>`).join('')}</div>
+      <p class="hint" style="margin-top:14px">Demo PINs: owner 1111 · reception 2222 · kitchen 3333 · waiter 4444</p></div>` : ''}</div>`;
 }
 
 /* ---------- login ---------- */
@@ -277,7 +363,7 @@ function renderLogin(role) {
     if (pin.length < 4) return say('Enter at least 4 digits');
     busy = true; say('');
     try { await B.login(role, pin); off(); unlock(); go(); }
-    catch (e) { pin = ''; dots(); say(e.message); }
+    catch (e) { if (e.signin) { off(); toast(e.message, true); go(); return; } pin = ''; dots(); say(e.message); }
     busy = false;
   };
   const press = (d) => { if (busy) return; if (d === 'go') return submit(); if (d === 'del') pin = pin.slice(0, -1); else if (pin.length < 8) pin += d; say(''); dots(); if (pin.length === 8) submit(); };
@@ -297,7 +383,7 @@ function renderLogin(role) {
 function shell(nav, body) {
   const r = route.view, st = S.settings;
   const lockBar = soundOn(r) && audioLocked() && r !== 'owner' ? `<div class="soundbar"><span>${I.sndOn} Sound is off until you tap: turn it on so the bell can ring</span><button class="btn s" data-a="unlock">Turn on sound</button></div>` : '';
-  return `<header class="bar"><div class="in2"><div class="brand"><div class="mark">${esc(st.name[0] || 'R')}</div><div><b>${esc(st.name)}</b><small>${ROLE[r]} portal</small></div></div>
+  return `<header class="bar"><div class="in2"><div class="brand">${mark(st)}<div><b>${esc(st.name)}</b><small>${ROLE[r]} portal</small></div></div>
     <nav class="nav">${nav.map(([h, label, icon, n]) => `<a href="#${h}" class="${('#' + h) === (location.hash || '#' + r) ? 'on' : ''}">${I[icon]}${label}${n ? `<span class="n">${n}</span>` : ''}</a>`).join('')}</nav>
     <div class="tools"><span class="live${online ? '' : ' off'}">${online ? 'Live' : 'Reconnecting'}</span>
     <button class="ib" data-a="sound" title="${soundOn(r) ? 'Mute alerts' : 'Turn alerts on'}" aria-label="${soundOn(r) ? 'Mute alerts' : 'Turn alerts on'}">${soundOn(r) ? I.sndOn : I.sndOff}</button>
@@ -307,8 +393,8 @@ function shell(nav, body) {
 const tstat = (n) => E.tableStatus(S, n);
 function tableGrid() {
   return `<div class="tables">${S.tables.map((t) => {
-    const s = tstat(t.n), call = s.calls.find((c) => c.type === 'waiter');
-    return `<button class="tbl ${s.code}" data-a="table" data-n="${t.n}">${call ? `<span class="callb">${I.bell}Call</span>` : ''}<b>Table ${t.n}</b><span class="chip ${s.code}">${E.LABEL[s.code]}</span>
+    const s = tstat(t.n), call = s.calls.find((c) => c.type === 'waiter' && !c.ack), bill = s.calls.find((c) => c.type === 'bill' && !c.ack);
+    return `<button class="tbl ${s.code}" data-a="table" data-n="${t.n}">${call ? `<span class="callb">${I.bell}Call</span>` : bill ? `<span class="callb">${I.bill}Bill</span>` : ''}<b>Table ${t.n}</b><span class="chip ${s.code}">${E.LABEL[s.code]}</span>
       <span class="meta">${s.since ? `${since(s.since)} · ${money(s.total)}` : 'Ready for guests'}</span></button>`;
   }).join('')}</div>`;
 }
@@ -363,10 +449,11 @@ function kitchenView() {
 function waiterView() {
   const ready = openOrders('ready');
   const calls = S.tables.flatMap((t) => t.calls.map((c) => ({ t, c }))).sort((a, b) => (!!a.c.ack - !!b.c.ack) || a.c.at - b.c.at);
-  const open = calls.filter((x) => !x.c.ack && x.c.type === 'waiter').length;
-  return shell([['waiter', 'Floor', 'waiter', open + ready.length]], `<div class="head"><h1>Floor</h1></div>
+  const open = calls.filter((x) => !x.c.ack).length, bills = calls.filter((x) => !x.c.ack && x.c.type === 'bill').length;
+  const ringMsg = !open ? '' : bills === open ? (bills > 1 ? `${bills} tables ask for the bill.` : 'A table asks for the bill.') : bills ? `${open} calls from tables, ${bills} asking for the bill.` : open > 1 ? `${open} tables need a waiter.` : 'A table needs a waiter.';
+  return shell([['waiter', 'Floor', 'waiter', open + ready.length]], `${open ? `<div class="ringbar">${I.bell}<b>${ringMsg} The bell rings until someone answers.</b></div>` : ''}<div class="head"><h1>Floor</h1></div>
     <div class="grid2"><div class="stack">
-      <section class="panel"><h2 class="sect">Calls from tables <span class="c">${open}</span></h2>${calls.length ? `<div class="stack">${calls.map(({ t, c }) => `<div class="callrow${c.ack ? ' acked' : c.type === 'bill' ? ' bill' : ''}"><div class="bell">${c.ack ? I.check : c.type === 'bill' ? I.bill : I.bell}</div><div class="tx"><b>${c.type === 'bill' ? `Table ${t.n} asks for the bill` : `Waiter needed at Table ${t.n}`}</b><span class="mute">${c.ack ? `Answered ${since(c.ack, 'agos')}` : `Waiting ${since(c.at, 'clock')}`}</span></div>${c.ack ? '' : `<button class="btn${c.type === 'bill' ? '' : ' ok'}" data-a="ack" data-n="${t.n}" data-id="${c.id}">${c.type === 'bill' ? 'Bringing the bill' : 'On my way'}</button>`}</div>`).join('')}</div>` : '<p class="empty">No calls. When a guest taps Call waiter, it rings here.</p>'}</section>
+      <section class="panel"><h2 class="sect">Calls from tables <span class="c">${open}</span></h2>${calls.length ? `<div class="stack">${calls.map(({ t, c }) => `<div class="callrow${c.ack ? ' acked' : c.type === 'bill' ? ' bill' : ''}"><div class="bell">${c.ack ? I.check : c.type === 'bill' ? I.bill : I.bell}</div><div class="tx"><b>${c.type === 'bill' ? `Table ${t.n} asks for the bill` : `Waiter needed at Table ${t.n}`}</b><span class="mute">${c.ack ? `Answered ${since(c.ack, 'agos')}` : `Waiting ${since(c.at, 'clock')}`}</span></div>${c.ack ? '' : `<button class="btn${c.type === 'bill' ? '' : ' ok'}" data-a="ack" data-n="${t.n}" data-id="${c.id}">${c.type === 'bill' ? 'Bringing the bill' : 'On my way'}</button>`}</div>`).join('')}</div>` : '<p class="empty">No calls. When a guest taps Call waiter or asks for the bill, it rings here.</p>'}</section>
       <section class="panel"><h2 class="sect">Ready to serve <span class="c">${ready.length}</span></h2>${listOr(ready, (o) => orderCard(o, 'waiter'), 'Nothing to carry right now.')}</section>
     </div><section class="panel"><h2 class="sect">Tables</h2>${tableGrid()}</section></div>`);
 }
@@ -374,10 +461,10 @@ function waiterView() {
 /* ---------- owner ---------- */
 function ownerView() {
   const placed = openOrders('placed').length;
-  const nav = [['owner', 'Dashboard', 'chart'], ['owner-tables', 'Tables & QR', 'qr'], ['owner-menu', 'Menu', 'menu'], ['owner-orders', 'Orders', 'list', placed], ['owner-settings', 'Settings', 'gear']];
+  const nav = [['owner', 'Dashboard', 'chart'], ['owner-tables', 'Tables & QR', 'qr'], ['owner-menu', 'Menu', 'menu'], ['owner-orders', 'Orders', 'list', placed], ['owner-activity', 'Activity', 'refresh'], ['owner-settings', 'Settings', 'gear']];
   const t = route.tab;
   if (t !== 'settings') ui.storage = undefined;
-  return shell(nav, t === 'tables' ? ownerTables() : t === 'menu' ? ownerMenu() : t === 'orders' ? ownerOrders() : t === 'settings' ? ownerSettings() : ownerDash());
+  return shell(nav, t === 'tables' ? ownerTables() : t === 'menu' ? ownerMenu() : t === 'orders' ? ownerOrders() : t === 'activity' ? `<div class="head"><h1>Activity</h1></div><p class="mute" style="margin-top:-8px">Sign-ins, wrong PINs and passwords, and every change made in the portals, newest first.</p>${logList(S.log)}` : t === 'settings' ? ownerSettings() : ownerDash());
 }
 function ownerDash() {
   const day0 = startOfDay(), range = ui.ownerRange, from = range === 'today' ? day0 : range === 'week' ? day0 - 6 * 864e5 : day0 - 29 * 864e5;
@@ -453,7 +540,7 @@ function dataSafety() {
   return `<section class="panel"><h2>Data safety</h2>${where}
     <h3 style="margin:14px 0 6px;font-size:16px">Restore points</h3><p class="mute" style="margin:0 0 8px">One is made every day and kept for 30 days, and one just before any restore, so a restore can be undone.</p>
     ${pts.length ? `<div class="stack" style="gap:6px">${pts.slice(0, 12).map((p) => `<div class="itemrow" style="padding:8px 12px"><div class="tx"><b>${new Date(p.at).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })}</b><span>${esc(p.reason)}</span></div><button class="btn soft s" data-a="rpoint" data-id="${esc(p.id)}">Restore</button></div>`).join('')}</div>` : '<p class="empty">No restore points yet.</p>'}
-    <h3 style="margin:16px 0 6px;font-size:16px">Backup file</h3><p class="mute" style="margin:0 0 8px">Everything in one file: menu with photos, tables, PINs and all orders and sales. Keep a copy somewhere else, for example once a week.</p>
+    <h3 style="margin:16px 0 6px;font-size:16px">Backup file</h3><p class="mute" style="margin:0 0 8px">Everything in one file: menu with photos, tables and all orders and sales. PINs are not included, so the file is safer to keep; restoring it keeps the PINs in use. Keep a copy somewhere else, for example once a week.</p>
     <div style="display:flex;gap:10px;flex-wrap:wrap"><button class="btn" data-a="backup">Download backup</button><label class="btn soft" style="cursor:pointer">Restore from file<input type="file" id="restore" accept=".json,application/json" hidden></label></div></section>`;
 }
 function ownerSettings() {
@@ -465,12 +552,15 @@ function ownerSettings() {
     <section class="panel"><h2>Restaurant</h2><form data-f="settings">
       <label class="field"><span>Restaurant name</span><input class="in" id="s-name" value="${esc(st.name)}" maxlength="50" required></label>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px"><label class="field"><span>Currency</span><input class="in" id="s-cur" value="${esc(st.currency)}" maxlength="6"></label><label class="field"><span>Tax (%)</span><input class="in num" id="s-tax" type="number" step="0.5" min="0" max="50" value="${+(st.taxRate * 100).toFixed(2)}"></label></div>
+      <label class="check"><input type="checkbox" id="s-lock" ${st.lockTables ? 'checked' : ''}> Staff open each table before guests can order</label>
+      <p class="hint" style="margin:-4px 0 12px">Stops orders from someone who photographed a QR code earlier. Reception or a waiter taps the table, then "Open for guests". The table closes again when it is paid.</p>
       <label class="field"><span>Web address for QR codes</span><input class="in" id="s-url" value="${esc(st.siteUrl)}" placeholder="${B.mode === 'local' ? 'https://your-restaurant.com' : esc(location.origin)}"></label>
       <p class="hint" style="margin-top:-8px">Leave empty to use ${B.mode === 'local' ? 'a placeholder address' : 'this address'}. Changing it changes every QR code: print them again.</p>
       <button class="btn" style="margin-top:10px">Save</button></form></section></div>
     <div class="stack"><section class="panel"><h2>Portal PINs</h2><p class="mute" style="margin-top:-6px">Each portal has its own PIN. Changing a PIN logs that portal out everywhere.</p><form data-f="pins">
       ${E.ROLES.map((r) => `<label class="field"><span>${ROLE[r]}</span><input class="in num" id="pin-${r}" inputmode="numeric" pattern="[0-9]{4,8}" value="${esc(S.pins[r])}" maxlength="8" required></label>`).join('')}
       <button class="btn">Save PINs</button></form></section>
+      <section class="panel"><h2>Signed-in devices</h2><p class="mute" style="margin-top:-6px">If a phone was lost or someone who left still has access, sign out every device. Each one then needs the restaurant's username and password again.</p><button class="btn soft" data-a="signoutall">${I.out} Sign out every device</button></section>
       ${B.mode === 'server' ? dataSafety() : ''}
       ${B.mode === 'local' ? `<section class="panel"><h2>Demo data</h2><p class="mute" style="margin-top:-6px">Start again with the sample menu, tables and sales.</p><button class="btn danger" data-a="reset">Reset the demo</button></section>` : ''}</div></div>`;
 }
@@ -485,10 +575,11 @@ function guestView() {
   const sub = cart.reduce((a, l) => a + (S.items.find((i) => i.id === l.itemId)?.price || 0) * l.qty, 0);
   const call = S.table.calls.find((c) => c.type === 'waiter'), active = S.orders.filter((o) => ['placed', 'cooking', 'ready'].includes(o.status)).length;
   document.body.classList.toggle('has-cart', n > 0 && ui.gtab === 'menu');
-  const head = `<div class="ghead"><div class="r1"><div class="mark">${esc(st.name[0] || 'R')}</div><div><h1>${esc(st.name)}</h1><span class="tno">Table ${S.table.n}</span></div>
+  const head = `<div class="ghead"><div class="r1">${mark(st)}<div><h1>${esc(st.name)}</h1><span class="tno">Table ${S.table.n}</span></div>
     <button class="callbtn${call && !call.ack ? ' on' : ''}" data-a="gcall" data-k="waiter">${I.bell}${call && !call.ack ? 'Waiter called' : 'Call waiter'}</button></div>
     ${ui.gtab === 'menu' ? `<div class="gtabs">${S.categories.filter((c) => S.items.some((i) => i.catId === c.id)).map((c) => `<a href="#${esc(location.hash.slice(1))}" data-a="gcat" data-id="${c.id}">${esc(c.name)}</a>`).join('')}</div>` : '<div style="height:12px"></div>'}</div>`;
-  const banner = call ? `<div class="banner ${call.ack ? 'ok' : 'wait'}">${I.bell}${call.ack ? 'A waiter is on the way to your table.' : 'We have let the waiters know. Someone will be with you shortly.'}</div>` : '';
+  const locked = st.lockTables && !S.table.open && !S.orders.some((o) => o.status !== 'rejected');
+  const banner = (locked ? `<div class="banner wait">${I.bell}Please ask a staff member to open your table for ordering. You can look at the menu meanwhile.</div>` : '') + (call ? `<div class="banner ${call.ack ? 'ok' : 'wait'}">${I.bell}${call.ack ? 'A waiter is on the way to your table.' : 'We have let the waiters know. Someone will be with you shortly.'}</div>` : '');
   let body;
   if (ui.gtab === 'menu') {
     body = S.categories.map((c) => { const its = S.items.filter((i) => i.catId === c.id); if (!its.length) return '';
@@ -513,6 +604,154 @@ function guestView() {
     <nav class="gnav"><a href="#${esc(location.hash.slice(1))}" data-a="gtab" data-k="menu" class="${ui.gtab === 'menu' ? 'on' : ''}">${I.menu}Menu</a><a href="#${esc(location.hash.slice(1))}" data-a="gtab" data-k="orders" class="${ui.gtab === 'orders' ? 'on' : ''}">${I.list}Your orders${active ? `<span class="n">${active}</span>` : ''}</a></nav>`;
 }
 
+/* ---------- super admin ---------- */
+let AD = null, adTimer = 0;
+async function loadAdmin(quiet) {
+  clearTimeout(adTimer);
+  try { AD = await B.overview(); }
+  catch (e) { if (e.signin) { toast('Please sign in again', true); location.replace('#'); return; } if (!quiet) toast(e.message, true); }
+  if (route?.view !== 'admin') return;
+  if (AD) renderAdmin();
+  adTimer = setTimeout(() => { if (route?.view === 'admin') loadAdmin(true); }, 20000);
+}
+const fmtMoney = (n, c) => `${c || 'Rs'} ${Math.round(n || 0).toLocaleString('en-US')}`;
+function adminShell(body) {
+  const tab = route.tab;
+  return `<header class="bar"><div class="in2"><div class="brand"><div class="mark">${I.gear}</div><div><b>Restaurant platform</b><small>Super admin${AD?.admin ? ' · ' + esc(AD.admin.username) : ''}</small></div></div>
+    <nav class="nav"><a href="#admin" class="${tab ? '' : 'on'}">${I.chart}Restaurants</a><a href="#admin-activity" class="${tab === 'activity' ? 'on' : ''}">${I.list}Activity</a><a href="#admin-account" class="${tab === 'account' ? 'on' : ''}">${I.gear}Account</a></nav>
+    <div class="tools"><button class="ib" data-a="signout" title="Sign out" aria-label="Sign out">${I.out}</button></div></div></header>
+    <main class="main" id="main">${body}</main>`;
+}
+function renderAdmin() {
+  if (!AD) return;
+  document.title = 'Super admin';
+  if (route.tab === 'activity') {
+    $('#app').innerHTML = adminShell(`<div class="head"><h1>Activity</h1></div><p class="mute" style="margin-top:-8px">Sign-ins and every change made in the super admin portal, newest first.</p>${logList(AD.log)}`);
+    return;
+  }
+  if (route.tab === 'account') {
+    if ($('#aa-cur') || $('#tf-code')) return; // keep what is being typed
+    $('#app').innerHTML = adminShell(`<div class="head"><h1>Super admin account</h1></div><section class="panel" style="max-width:520px"><form data-f="adminacct">
+      <label class="field"><span>Username</span><input class="in" id="aa-user" value="${esc(AD.admin.username)}" autocapitalize="none" spellcheck="false" required minlength="3" maxlength="30"></label>
+      <label class="field"><span>New password (leave empty to keep it)</span><input class="in" id="aa-pass" type="password" autocomplete="new-password" minlength="10"></label>
+      <label class="field"><span>Current password</span><input class="in" id="aa-cur" type="password" autocomplete="current-password" required></label>
+      <p class="hint" style="margin-top:-6px">Changing the password signs the super admin out on every other device.</p><button class="btn">Save</button></form></section>
+      <section class="panel" style="max-width:520px;margin-top:16px" id="tfbox">${twofaPanel()}</section>`);
+    return;
+  }
+  const list = AD.restaurants, live = list.filter((r) => r.status !== 'deleted');
+  const counts = { all: live.length, active: live.filter((r) => r.status === 'active').length, suspended: live.filter((r) => r.status === 'suspended').length, deleted: list.length - live.length };
+  const sum = (k) => live.reduce((a, r) => a + r.stats[k], 0);
+  const curs = [...new Set(live.map((r) => r.stats.currency))];
+  const money1 = (k) => (curs.length <= 1 ? fmtMoney(sum(k), curs[0]) : 'Mixed');
+  const f = ui.rfilter, shown = list.filter((r) => (f === 'all' ? r.status !== 'deleted' : r.status === f)).sort((a, b) => b.stats.salesToday - a.stats.salesToday || b.createdAt - a.createdAt);
+  const y = window.scrollY, search = $('#rsearch')?.value || '';
+  $('#app').innerHTML = adminShell(`<div class="head"><h1>Restaurants</h1><button class="btn" data-a="radd">${I.plus} Register restaurant</button></div>
+    <div class="kpis"><div class="kpi"><small>Restaurants</small><b>${counts.all}</b><em>${counts.active} active · ${counts.suspended} paused</em></div>
+      <div class="kpi"><small>Sales today</small><b class="num">${money1('salesToday')}</b><em>${sum('billsToday')} bills paid</em></div>
+      <div class="kpi"><small>Orders today</small><b class="num">${sum('ordersToday')}</b><em>${sum('liveOrders')} in progress now</em></div>
+      <div class="kpi"><small>Tables in use now</small><b>${sum('busy')}<em> / ${sum('tables')}</em></b></div>
+      <div class="kpi"><small>Sales, last 30 days</small><b class="num">${money1('sales30')}</b><em>${money1('sales7')} in 7 days</em></div></div>
+    <div class="rtools"><div class="nav" style="flex:none">${[['all', 'All'], ['active', 'Active'], ['suspended', 'Paused'], ['deleted', 'Removed']].map(([k, l]) => `<a href="#admin" data-a="rfilter" data-k="${k}" class="${f === k ? 'on' : ''}">${l} <span class="mute sm">${counts[k]}</span></a>`).join('')}</div>
+      <input class="in" id="rsearch" type="search" placeholder="Search name, owner, city, username" value="${esc(search)}" aria-label="Search restaurants"></div>
+    ${shown.length ? `<div class="rcards">${shown.map(rcard).join('')}</div>` : `<p class="empty">${f === 'all' ? `No restaurants yet. <button class="btn s" data-a="radd" style="margin-left:6px">${I.plus} Register the first one</button>` : 'None here.'}</p>`}`);
+  filterCards();
+  window.scrollTo(0, y);
+}
+const fmtWhen = (t) => new Date(t).toLocaleString([], { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
+function logList(log) {
+  const list = [...(log || [])].reverse().slice(0, 300);
+  return list.length ? `<section class="panel"><div class="loglist">${list.map((x) => `<div class="logrow${/^Wrong/.test(x.what) ? ' bad' : ''}"><span class="mute sm nowrap">${fmtWhen(x.at)}</span><b>${esc((window.Platform?.ROLE || {})[x.who] || x.who)}</b><span>${esc(x.what)}</span></div>`).join('')}</div></section>`
+    : '<p class="empty">Nothing yet.</p>';
+}
+let tf = null; // two-step sign-in being set up
+function twofaPanel() {
+  if (!B.has2fa) return `<h2>Two-step sign-in</h2><p class="mute">Available in the full app: the super admin also enters a code from an authenticator app on their phone.</p>`;
+  if (AD.admin.twofa) return `<h2>Two-step sign-in <span class="chip served" style="vertical-align:3px">On</span></h2><p class="mute" style="margin-top:-6px">Signing in as super admin also needs the 6-digit code from your authenticator app.</p>
+    <form data-f="twofa" data-on="0"><div class="f2"><label class="field"><span>Current password</span><input class="in" id="tf-cur" type="password" autocomplete="current-password" required></label><label class="field"><span>Code from the app</span><input class="in num" id="tf-code" inputmode="numeric" maxlength="6" required></label></div><button class="btn danger">Turn off</button></form>`;
+  if (!tf) return `<h2>Two-step sign-in <span class="chip" style="vertical-align:3px">Off</span></h2><p class="mute" style="margin-top:-6px">Recommended. Even someone who learns the password cannot sign in without the code from your phone. Use any authenticator app, such as Google Authenticator or Microsoft Authenticator.</p><button class="btn" data-a="tfstart">Turn on</button>`;
+  return `<h2>Turn on two-step sign-in</h2><ol class="steps"><li>In your authenticator app, add an account and scan this code.</li></ol>
+    <div class="tfqr">${qrSvg(tf.uri)}</div><p class="hint" style="text-align:center">Can't scan? Enter this key: <code style="user-select:all">${esc(tf.secret.replace(/(.{4})/g, '$1 ').trim())}</code></p>
+    <ol class="steps" start="2"><li>Enter the 6-digit code the app shows, and your password.</li></ol>
+    <form data-f="twofa" data-on="1"><div class="f2"><label class="field"><span>Code from the app</span><input class="in num" id="tf-code" inputmode="numeric" maxlength="6" required></label><label class="field"><span>Current password</span><input class="in" id="tf-cur" type="password" autocomplete="current-password" required></label></div>
+    <div style="display:flex;gap:8px"><button class="btn">Turn on</button><button type="button" class="btn soft" data-a="tfcancel">Cancel</button></div></form>
+    <p class="hint">If the phone is ever lost, the server settings can reset the super admin (see the README).</p>`;
+}
+function purgeModal(id) {
+  const r = AD.restaurants.find((x) => x.id === id); if (!r) return;
+  openModal(`${mhead('Delete forever')}<form class="db" data-f="purge" data-id="${esc(id)}" id="pgform"><div class="banner wait" style="margin:0 0 12px">${I.trash}This deletes ${esc(r.name)}'s menu, tables, orders, sales, restore points and archive. It cannot be undone.</div>
+    <p class="mute" style="margin-top:0">If the data might be needed later, ask the owner to download a backup first.</p>
+    <label class="field"><span>Type <b>${esc(r.name)}</b> to confirm</span><input class="in" id="pg-name" autocomplete="off" required></label><p class="err" id="pg-err"></p></form>
+    <div class="df"><button class="btn soft" data-a="close">Cancel</button><button class="btn danger" style="flex:1" type="submit" form="pgform">Delete forever</button></div>`);
+}
+function rcard(r) {
+  const st = r.stats, c = st.currency, d = r.details || {}, mx = Math.max(1, ...r.week);
+  const chip = { active: ['served', 'Active'], suspended: ['placed', 'Paused'], deleted: ['rejected', 'Removed'] }[r.status];
+  const hay = [r.name, d.owner, d.city, d.address, d.phone, d.email, r.username, r.id].join(' ').toLowerCase();
+  const row = (k, v) => (v ? `<div><dt>${k}</dt><dd>${v}</dd></div>` : '');
+  const glink = B.adminGuestLink(r);
+  return `<article class="rcard${r.status !== 'active' ? ' dim' : ''}" data-hay="${esc(hay)}">
+    <div class="rtop">${mark({ name: r.name, logo: r.logo }, 'mark big')}<div class="tx"><b>${esc(r.name)}</b><span class="mute sm">Since ${new Date(r.createdAt).toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' })}</span></div><span class="chip ${chip[0]}">${chip[1]}</span></div>
+    ${r.username ? '' : '<div class="banner wait" style="margin:10px 0 0">No sign-in yet. Edit it to give it a username and password.</div>'}
+    <dl class="rdl">${row('Owner', esc(d.owner))}${row('Phone', d.phone ? `<a href="tel:${esc(d.phone.replace(/[^\d+]/g, ''))}">${esc(d.phone)}</a>` : '')}${row('Email', d.email ? `<a href="mailto:${esc(d.email)}">${esc(d.email)}</a>` : '')}${row('Address', esc([d.address, d.city].filter(Boolean).join(', ')))}${row('Username', r.username ? `<code>${esc(r.username)}</code>` : '')}${row('Notes', esc(d.notes))}</dl>
+    <div class="rstats"><div><small>Sales today</small><b class="num">${fmtMoney(st.salesToday, c)}</b></div><div><small>Orders today</small><b class="num">${st.ordersToday}</b></div><div><small>Live orders</small><b class="num">${st.liveOrders}</b></div>
+      <div><small>Tables in use</small><b class="num">${st.busy} / ${st.tables}</b></div><div><small>7 days</small><b class="num">${fmtMoney(st.sales7, c)}</b></div><div><small>30 days</small><b class="num">${fmtMoney(st.sales30, c)}</b></div></div>
+    <div class="spark" aria-label="Sales in the last 7 days">${r.week.map((v, i) => `<i class="${i === 6 ? 'today' : ''}" style="height:${Math.max(4, v / mx * 100).toFixed(1)}%" title="${fmtMoney(v, c)}"></i>`).join('')}</div>
+    <p class="mute sm" style="margin:8px 0 0">${st.items} menu items in ${st.categories} categories${st.topItem ? ` · Best seller: <b>${esc(st.topItem.name)}</b> (${st.topItem.qty})` : ''}${st.lastOrderAt ? ` · Last order ${agoS(st.lastOrderAt)}` : ' · No orders yet'}</p>
+    <div class="acts">${r.status === 'deleted'
+      ? `<button class="btn soft s" data-a="rstatus" data-id="${esc(r.id)}" data-k="active">Restore</button><button class="btn soft s dangerT" data-a="rpurge" data-id="${esc(r.id)}">${I.trash} Delete forever</button>`
+      : `<button class="btn soft s" data-a="redit" data-id="${esc(r.id)}">${I.edit} Edit</button>${glink && r.status === 'active' ? `<a class="btn soft s" href="${esc(glink)}" target="${B.mode === 'local' ? '_self' : '_blank'}" rel="noopener">Guest menu</a>` : ''}
+        <button class="btn soft s" data-a="rstatus" data-id="${esc(r.id)}" data-k="${r.status === 'active' ? 'suspended' : 'active'}">${r.status === 'active' ? 'Pause access' : 'Activate'}</button>
+        <button class="btn soft s dangerT" data-a="rstatus" data-id="${esc(r.id)}" data-k="deleted">${I.trash} Remove</button>`}</div></article>`;
+}
+function filterCards() {
+  const q = ($('#rsearch')?.value || '').trim().toLowerCase();
+  for (const c of $$('.rcard')) c.hidden = !!q && !q.split(/\s+/).every((w) => c.dataset.hay.includes(w));
+}
+document.addEventListener('input', (e) => { if (e.target.id === 'rsearch') filterCards(); });
+const pwGen = () => { const a = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789', b = new Uint32Array(12); crypto.getRandomValues(b); return [...b].map((x) => a[x % a.length]).join(''); };
+let restCtx = null;
+function restModal(id) {
+  const r = id ? AD.restaurants.find((x) => x.id === id) : null, d = r?.details || {};
+  let logo = r?.logo || null, logoChanged = false;
+  const v = (k, dv) => esc($('#r-' + k)?.value ?? dv ?? '');
+  const draw = (err) => {
+    const sample = $('#r-sample') ? $('#r-sample').checked : true;
+    openModal(`${mhead(r ? 'Edit restaurant' : 'Register a restaurant')}<form class="db" data-f="rest" id="restform" autocomplete="off">
+      <div style="display:flex;gap:14px;align-items:center;margin-bottom:14px">${mark({ name: $('#r-name')?.value || r?.name || '+', logo }, 'mark xl')}
+        <div><label class="btn soft s" style="cursor:pointer">${logo ? 'Change logo' : 'Upload logo'}<input type="file" id="r-logo" accept="image/*" hidden></label>${logo ? '<button type="button" class="btn s" style="background:none;color:var(--alert)" data-a="rlogodel">Remove</button>' : ''}<p class="hint">Shown in every portal and on the guest menu. A square picture looks best.</p></div></div>
+      <h3 class="fsec">Restaurant details</h3>
+      <label class="field"><span>Restaurant name</span><input class="in" id="r-name" maxlength="50" required value="${v('name', r?.name)}"></label>
+      <div class="f2"><label class="field"><span>Owner or contact person</span><input class="in" id="r-owner" maxlength="60" value="${v('owner', d.owner)}"></label>
+      <label class="field"><span>Phone</span><input class="in" id="r-phone" type="tel" maxlength="30" value="${v('phone', d.phone)}"></label></div>
+      <div class="f2"><label class="field"><span>Email</span><input class="in" id="r-email" type="email" maxlength="80" value="${v('email', d.email)}"></label>
+      <label class="field"><span>City</span><input class="in" id="r-city" maxlength="60" value="${v('city', d.city)}"></label></div>
+      <label class="field"><span>Address</span><input class="in" id="r-address" maxlength="200" value="${v('address', d.address)}"></label>
+      <label class="field"><span>Notes (only the super admin sees these)</span><textarea class="in" id="r-notes" maxlength="300">${v('notes', d.notes)}</textarea></label>
+      <h3 class="fsec">Sign-in for the restaurant</h3>
+      <div class="f2"><label class="field"><span>Username</span><input class="in" id="r-user" maxlength="30" autocapitalize="none" spellcheck="false" required value="${v('user', r?.username)}"></label>
+      <label class="field"><span>${r?.username ? 'New password (leave empty to keep)' : 'Password (at least 8 characters)'}</span><div style="display:flex;gap:6px"><input class="in" id="r-pass" type="text" autocomplete="new-password" spellcheck="false" ${r?.username ? '' : 'required'} minlength="8" value="${v('pass', '')}"><button type="button" class="btn soft s" data-a="pwgen" title="Make a strong password">Make one</button></div></label></div>
+      ${r ? '' : `<h3 class="fsec">Start</h3><div class="f2"><label class="field"><span>Number of tables</span><input class="in num" id="r-tables" type="number" min="1" max="200" required value="${v('tables', 10)}"></label>
+      <label class="check" style="align-self:end;margin-bottom:14px"><input type="checkbox" id="r-sample" ${sample ? 'checked' : ''}> Start with a sample menu</label></div>`}
+      ${err ? `<p class="err">${esc(err)}</p>` : ''}</form>
+      <div class="df"><button class="btn soft" data-a="close">Cancel</button><button class="btn" style="flex:1" type="submit" form="restform">${r ? 'Save changes' : 'Register restaurant'}</button></div>`, () => {});
+    $('#r-logo').onchange = async (e) => { const f = e.target.files[0]; if (!f) return; try { logo = await shrink(f, 400, true); logoChanged = true; draw(); } catch (er) { draw(er.message); } };
+  };
+  draw();
+  if (!r) $('#r-name').focus();
+  return { id, draw, getLogo: () => (logoChanged ? logo : undefined), clearLogo() { logo = null; logoChanged = true; draw(); } };
+}
+function createdModal(p, r) {
+  const url = B.signinUrl();
+  openModal(`${mhead('Restaurant registered')}<div class="db"><div class="banner ok" style="margin:0 0 14px">${I.check}${esc(p.name)} has its own portals, menu, tables and data.</div>
+    <p style="margin:0 0 10px">Give these to the restaurant. The password is shown only now.</p>
+    <dl class="rdl" style="margin:0"><div><dt>Address</dt><dd>${esc(url)}</dd></div><div><dt>Username</dt><dd><code>${esc(p.username)}</code></dd></div><div><dt>Password</dt><dd><code>${esc(p.password)}</code></dd></div>
+    <div><dt>Portal PINs</dt><dd>Owner 1111 · Reception 2222 · Kitchen 3333 · Waiter 4444</dd></div></dl>
+    <p class="hint">The owner should change the PINs right away in Owner → Settings, and print the table QR codes from Owner → Tables &amp; QR.</p></div>
+    <div class="df"><button class="btn soft" data-a="copycreds" data-t="${esc(`${p.name}\nAddress: ${url}\nUsername: ${p.username}\nPassword: ${p.password}\nPortal PINs: Owner 1111, Reception 2222, Kitchen 3333, Waiter 4444 (change them in Owner > Settings)`)}">Copy</button><button class="btn" style="flex:1" data-a="close">Done</button></div>`);
+  void r;
+}
+
 /* ================= modals ================= */
 let modalLive = null;
 function openModal(html, live) {
@@ -533,6 +772,7 @@ function tableModal(n) {
     const y = $('#ov .db')?.scrollTop || 0;
     $('#modal').innerHTML = `<div class="ov" id="ov"><div class="dlg" role="dialog" aria-modal="true">${mhead(`Table ${n} <span class="chip ${s.code}" style="vertical-align:4px">${E.LABEL[s.code]}</span>`)}<div class="db">
       ${s.calls.map((c) => `<div class="callrow${c.ack ? ' acked' : c.type === 'bill' ? ' bill' : ''}" style="margin-bottom:10px"><div class="bell">${c.type === 'bill' ? I.bill : I.bell}</div><div class="tx"><b>${c.type === 'bill' ? 'Asked for the bill' : 'Called a waiter'}</b><span class="mute">${since(c.at, 'agos')}${c.ack ? ' · answered' : ''}</span></div>${c.ack ? '' : `<button class="btn s" data-a="ack" data-n="${n}" data-id="${c.id}">Answer</button>`}</div>`).join('')}
+      ${S.settings.lockTables && !t.open && !live.length && r !== 'kitchen' ? `<div class="callrow" style="margin-bottom:10px"><div class="bell">${I.qr}</div><div class="tx"><b>Closed for ordering</b><span class="mute">Guests at this table can order once it is opened.</span></div><button class="btn ok" data-a="opentable" data-n="${n}">Open for guests</button></div>` : ''}
       ${s.orders.length ? `<div class="stack">${s.orders.map((o) => orderCard(o, r)).join('')}</div>` : '<p class="empty">No orders at this table.</p>'}
       ${served.length ? `<div class="panel" style="margin-top:14px;box-shadow:none"><div class="tot"><span>Served items</span><span class="num">${money(sub)}</span></div><div class="tot"><span>Tax</span><span class="num">${money(tax)}</span></div><div class="tot b"><span>Bill total</span><span class="num">${money(sub + tax)}</span></div></div>` : ''}
       </div>${canClose && s.orders.length ? `<div class="df" style="flex-wrap:wrap">${pending ? '<p class="hint" style="margin:0;flex-basis:100%">Serve or reject every order before closing this table.</p>' : ''}
@@ -569,14 +809,20 @@ function itemModal(id) {
   return { getImg: () => img, setImg: (v) => { img = v; draw(); }, id };
 }
 let itemCtx = null;
-function shrink(file) {
+function shrink(file, max = 560, alpha = false) {
   return new Promise((ok, no) => {
     if (!/^image\//.test(file.type)) return no(new Error('Choose an image file'));
     const url = URL.createObjectURL(file), im = new Image();
     im.onload = () => {
-      const s = Math.min(1, 560 / Math.max(im.width, im.height)), c = document.createElement('canvas');
+      const s = Math.min(1, max / Math.max(im.width, im.height)), c = document.createElement('canvas');
       c.width = Math.round(im.width * s); c.height = Math.round(im.height * s);
-      c.getContext('2d').drawImage(im, 0, 0, c.width, c.height); URL.revokeObjectURL(url);
+      const g = c.getContext('2d');
+      if (alpha) { // logos: keep a transparent background when the file is small enough
+        g.drawImage(im, 0, 0, c.width, c.height); URL.revokeObjectURL(url);
+        const png = c.toDataURL('image/png'); if (png.length <= 300000) return ok(png);
+        const webp = c.toDataURL('image/webp', 0.9); if (webp.startsWith('data:image/webp') && webp.length <= 300000) return ok(webp);
+        g.globalCompositeOperation = 'destination-over'; g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+      } else { g.drawImage(im, 0, 0, c.width, c.height); URL.revokeObjectURL(url); }
       let q = 0.82, d = c.toDataURL('image/jpeg', q);
       while (d.length > 300000 && q > 0.4) { q -= 0.1; d = c.toDataURL('image/jpeg', q); }
       ok(d);
@@ -634,6 +880,27 @@ document.addEventListener('click', async (e) => {
     case 'sound': LS.set('rt_snd_' + route.view, !soundOn(route.view)); unlock(); render(); break;
     case 'unlock': unlock(); setTimeout(render, 150); break;
     case 'logout': await B.logout(route.view); location.hash = ''; break;
+    case 'signout': B.signout(); clearTimeout(adTimer); if (location.hash && location.hash !== '#') location.hash = ''; else go(); break;
+    case 'rfilter': ui.rfilter = el.dataset.k; renderAdmin(); break;
+    case 'radd': restCtx = restModal(); break;
+    case 'redit': restCtx = restModal(id); break;
+    case 'rlogodel': restCtx?.clearLogo(); break;
+    case 'rpurge': purgeModal(id); break;
+    case 'tfstart': try { tf = await B.twofaStart(); $('#tfbox').innerHTML = twofaPanel(); $('#tf-code').focus(); } catch (er) { toast(er.message, true); if (er.signin) location.replace('#'); } break;
+    case 'tfcancel': tf = null; $('#tfbox').innerHTML = twofaPanel(); break;
+    case 'signoutall': if (el.dataset.sure !== '1') { el.dataset.sure = '1'; el.textContent = 'Tap again: every phone and computer must sign in again'; return; }
+      el.disabled = true; try { await B.signoutAll(); toast('Every device was signed out'); } catch (er) { toast(er.message, true); } break;
+    case 'opentable': el.disabled = true; await act('openTable', { table: n }, `Table ${n} is open for guests`); break;
+    case 'pwgen': $('#r-pass').value = pwGen(); $('#r-pass').dataset.touched = '1'; break;
+    case 'copycreds': try { await navigator.clipboard.writeText(el.dataset.t); toast('Copied'); } catch { toast('Copy did not work here. Select the text instead.', true); } break;
+    case 'rstatus': {
+      const k = el.dataset.k, r = AD?.restaurants.find((x) => x.id === id); if (!r) break;
+      const ask = { suspended: 'Tap again: staff are signed out and guests cannot order', deleted: 'Tap again to remove it' }[k];
+      if (ask && el.dataset.sure !== '1') { el.dataset.sure = '1'; el.textContent = ask; return; }
+      el.disabled = true;
+      try { await B.updateRestaurant({ id, status: k }); toast({ active: `${r.name} is active`, suspended: `${r.name} is paused`, deleted: `${r.name} was removed. It can be restored from Removed.` }[k]); }
+      catch (er) { toast(er.message, true); if (er.signin) { location.replace('#'); break; } }
+      loadAdmin(); break; }
     case 'table': tableModal(n); break;
     case 'confirm': el.disabled = true; await act('confirmOrder', { id }, 'Sent to the kitchen'); break;
     case 'reject': rejectModal(id); break;
@@ -696,11 +963,55 @@ document.addEventListener('submit', async (e) => {
   const k = f.dataset.f, btn = f.querySelector('button:not([type=button])') || $('#ov .df .btn:last-child');
   if (btn) btn.disabled = true;
   let ok = null;
+  if (k === 'signin') {
+    const need2 = !$('#si-2fa').hidden;
+    try {
+      const kind = await B.signin($('#si-user').value.trim(), $('#si-pass').value, $('#si-keep').checked, need2 ? $('#si-code').value.trim() : undefined);
+      if (kind === '2fa') { $('#si-2fa').hidden = false; $('#si-err').textContent = ''; $('#si-code').focus(); if (btn) btn.disabled = false; return; }
+      unlock(); if (kind === 'admin') location.hash = '#admin'; else go();
+    } catch (er) { $('#si-err').textContent = er.message; if (need2) { $('#si-code').value = ''; $('#si-code').focus(); } else { $('#si-pass').value = ''; $('#si-pass').focus(); } if (btn) btn.disabled = false; }
+    return;
+  }
+  if (k === 'setup') {
+    const say = (m) => { $('#su-err').textContent = m; if (btn) btn.disabled = false; };
+    if ($('#su-pass').value !== $('#su-pass2').value) return say('The two passwords are not the same');
+    try { await B.setup($('#su-code').value.trim(), $('#su-user').value.trim(), $('#su-pass').value); location.hash = '#admin'; }
+    catch (er) { say(er.message); }
+    return;
+  }
+  if (k === 'rest') {
+    const id = restCtx?.id, d = { name: $('#r-name').value, owner: $('#r-owner').value, phone: $('#r-phone').value, email: $('#r-email').value, city: $('#r-city').value, address: $('#r-address').value, notes: $('#r-notes').value, username: $('#r-user').value.trim(), password: $('#r-pass').value };
+    try {
+      if (id) { await B.updateRestaurant({ id, details: d, logo: restCtx.getLogo() }); closeModal(); toast('Saved'); }
+      else {
+        const p = { ...d, tables: +$('#r-tables').value, sample: $('#r-sample').checked }; const lg = restCtx.getLogo(); if (lg) p.logo = lg;
+        const res = await B.createRestaurant(p); createdModal(p, res);
+      }
+      loadAdmin();
+    } catch (er) { if (er.signin) { closeModal(); location.replace('#'); return; } restCtx?.draw(er.message); }
+    return;
+  }
+  if (k === 'purge') {
+    try { await B.purgeRestaurant({ id: f.dataset.id, confirm: $('#pg-name').value }); closeModal(); toast('Deleted forever'); loadAdmin(); }
+    catch (er) { $('#pg-err').textContent = er.message; if (btn) btn.disabled = false; if (er.signin) { closeModal(); location.replace('#'); } }
+    return;
+  }
+  if (k === 'twofa') {
+    try { await B.twofaSet({ on: f.dataset.on === '1', code: $('#tf-code').value.trim(), current: $('#tf-cur').value }); tf = null; toast(f.dataset.on === '1' ? 'Two-step sign-in is on' : 'Two-step sign-in is off'); AD = await B.overview(); $('#tfbox').innerHTML = twofaPanel(); }
+    catch (er) { toast(er.message, true); if (er.signin) { location.replace('#'); return; } if (btn) btn.disabled = false; }
+    return;
+  }
+  if (k === 'adminacct') {
+    try { await B.adminAccount({ username: $('#aa-user').value.trim(), password: $('#aa-pass').value, current: $('#aa-cur').value }); toast('Saved'); $('#aa-cur').value = ''; $('#aa-pass').value = ''; AD = null; loadAdmin(); }
+    catch (er) { toast(er.message, true); if (er.signin) location.replace('#'); }
+    if (btn && document.contains(btn)) btn.disabled = false;
+    return;
+  }
   if (k === 'tables') ok = await act('setTableCount', { count: $('#tcount').value }, 'Tables updated');
   if (k === 'cat') { ok = await act('saveCategory', { name: $('#newcat').value }, 'Category added'); if (ok?.id) ui.ownerCat = ok.id; }
   if (k === 'catname') { $('[data-a=catname-go]')?.click(); return; }
   if (k === 'reject') { $('[data-a=reject-go]')?.click(); return; }
-  if (k === 'settings') ok = await act('saveSettings', { name: $('#s-name').value, currency: $('#s-cur').value, taxRate: (+$('#s-tax').value || 0) / 100, siteUrl: $('#s-url').value }, 'Settings saved');
+  if (k === 'settings') ok = await act('saveSettings', { name: $('#s-name').value, currency: $('#s-cur').value, taxRate: (+$('#s-tax').value || 0) / 100, siteUrl: $('#s-url').value, lockTables: $('#s-lock').checked }, 'Settings saved');
   if (k === 'pins') { const p = {}; E.ROLES.forEach((r) => { p[r] = $('#pin-' + r).value; }); ok = await act('setPins', p, 'PINs saved'); if (ok?.changed?.includes('owner')) { await B.logout('owner'); go(); } }
   if (k === 'item') {
     ok = await act('saveItem', { id: itemCtx?.id, name: $('#f-name').value, price: $('#f-price').value, catId: $('#f-cat').value, desc: $('#f-desc').value, veg: $('#f-veg').checked, available: $('#f-av').checked, img: itemCtx?.getImg() }, 'Item saved');
