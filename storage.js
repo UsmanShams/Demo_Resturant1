@@ -11,6 +11,19 @@ const path = require('path');
 const KEEP_DAYS = 30;
 const today = () => new Date().toISOString().slice(0, 10);
 class Conflict extends Error {}
+// Restore points kept: every one from the last 7 days, then the newest of each week up to 30 days.
+// Returns the ones to delete from a list of { id, at }.
+function toPrune(list, now = Date.now()) {
+  const week = 7 * 864e5, seen = new Set(), drop = [];
+  for (const x of [...list].sort((a, b) => b.at - a.at)) {
+    const age = now - x.at;
+    if (age < week) continue;
+    const bucket = Math.floor(age / week);
+    if (age >= KEEP_DAYS * 864e5 || seen.has(bucket) || x.before) drop.push(x.id);
+    else seen.add(bucket);
+  }
+  return drop;
+}
 const okKey = (k) => { if (!/^[a-z0-9-]{1,40}$/.test(k)) throw new Error('Bad key'); return k; };
 
 /* ---------------- files ---------------- */
@@ -70,8 +83,8 @@ function fileStore(dir) {
       const f = path.join(w.bk, reason === 'daily' ? `${today()}.json` : `${today()}-${reason}-${Date.now()}.json`);
       if (reason === 'daily' && fs.existsSync(f)) return;
       writeSafe(f, JSON.stringify(s));
-      const cut = Date.now() - KEEP_DAYS * 864e5;
-      for (const n of fs.readdirSync(w.bk)) { const p = path.join(w.bk, n); if (fs.statSync(p).mtimeMs < cut) fs.unlinkSync(p); }
+      const list = fs.readdirSync(w.bk).map((n) => ({ id: n, at: fs.statSync(path.join(w.bk, n)).mtimeMs, before: n.includes('-before') }));
+      for (const n of toPrune(list)) fs.unlinkSync(path.join(w.bk, n));
     },
     async snapshots(key) {
       const w = where(key); if (!fs.existsSync(w.bk)) return [];
@@ -173,7 +186,9 @@ async function pgStore(url) {
       await retry(() => tx(async (c) => {
         if (reason === 'daily') await c.query(`INSERT INTO rs_snaps (key, reason, data) SELECT $1, 'daily', $2 WHERE NOT EXISTS (SELECT 1 FROM rs_snaps WHERE key = $1 AND reason = 'daily' AND taken_at::date = now()::date)`, [key, JSON.stringify(s)]);
         else await c.query('INSERT INTO rs_snaps (key, reason, data) VALUES ($1, $2, $3)', [key, reason, JSON.stringify(s)]);
-        await c.query(`DELETE FROM rs_snaps WHERE key = $1 AND taken_at < now() - interval '${KEEP_DAYS} days'`, [key]);
+        const all = (await c.query('SELECT id, reason, taken_at FROM rs_snaps WHERE key = $1', [key])).rows;
+        const drop = toPrune(all.map((x) => ({ id: String(x.id), at: new Date(x.taken_at).getTime(), before: x.reason !== 'daily' })));
+        if (drop.length) await c.query('DELETE FROM rs_snaps WHERE key = $1 AND id = ANY($2::bigint[])', [key, drop]);
       }));
     },
     async snapshots(key) {
@@ -218,4 +233,4 @@ async function pgStore(url) {
   };
 }
 
-module.exports = { fileStore, pgStore, Conflict };
+module.exports = { fileStore, pgStore, Conflict, toPrune };

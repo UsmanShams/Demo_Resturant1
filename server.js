@@ -105,12 +105,64 @@ function totpOk(secret, code) { // a code works once, within about 30 seconds ei
   return false;
 }
 
-/* ---------- live clients ---------- */
+/* ---------- live clients ----------
+   A screen gets its full view once when it connects. After that, each change sends only what changed
+   (orders and sales that are new or moved on, and any other part that is different), so a busy restaurant's
+   staff screens stay fast and the hosting's bandwidth goes much further. Guests' views are small and sent whole. */
+const SMALL = ['settings', 'categories', 'items', 'tables', 'pins'];
+function summarize(view) {
+  const fp = (arr, f) => new Map((arr || []).map((x) => [x.id, f(x)]));
+  const log = view.log || [], last = log[log.length - 1];
+  return { v: view.v, orders: fp(view.orders, (o) => `${o.status}|${o.history.length}|${o.reason || ''}`), sales: fp(view.sales, () => 1),
+    small: Object.fromEntries(SMALL.filter((k) => view[k] !== undefined).map((k) => [k, JSON.stringify(view[k])])),
+    logLen: log.length, logLast: last ? last.at + '|' + last.what : '' };
+}
+function diff(prev, next, view) {
+  const keyed = (name, fps) => {
+    const up = view[name].filter((x) => prev[name].get(x.id) !== fps.get(x.id)), rm = [];
+    for (const id of prev[name].keys()) if (!fps.has(id)) rm.push(id);
+    return up.length || rm.length ? { up, rm } : undefined;
+  };
+  const patch = { from: prev.v, v: view.v, set: {} };
+  for (const k of SMALL) if (next.small[k] !== prev.small[k]) patch.set[k] = view[k];
+  patch.orders = keyed('orders', next.orders); patch.sales = keyed('sales', next.sales);
+  if (view.log) {
+    const log = view.log;
+    let i = log.length - 1; while (i >= 0 && log[i].at + '|' + log[i].what !== prev.logLast) i--;
+    if (i < 0 && prev.logLast) patch.set.log = log; else { patch.logAdd = log.slice(i + 1); patch.logLen = log.length; }
+  }
+  return patch;
+}
+// one view per portal per change, shared by every screen of that portal
+function roleView(t, role, cache) {
+  if (cache[role]) return cache[role];
+  const view = Engine.view(t.state, { role }), sum = summarize(view), prev = t.sent?.[role];
+  const out = { view, sum, full: `data: ${JSON.stringify(view)}\n\n`, prevV: prev?.v, patch: prev ? `data: ${JSON.stringify({ patch: diff(prev, sum, view) })}\n\n` : null };
+  return (cache[role] = out);
+}
 function push(t) {
+  const cache = {};
   for (const c of t.clients) {
     if (c.token && !verify(c.token)) { c.res.end(); t.clients.delete(c); continue; }
-    c.res.write(`data: ${JSON.stringify(viewFor(t, c.actor))}\n\n`);
+    if (c.actor.role === 'customer') { c.res.write(`data: ${JSON.stringify(viewFor(t, c.actor))}\n\n`); continue; }
+    const rv = roleView(t, c.actor.role, cache);
+    c.res.write(rv.patch && c.v === rv.prevV ? rv.patch : rv.full);
+    c.v = rv.sum.v;
   }
+  t.sent = t.sent || {};
+  for (const [role, rv] of Object.entries(cache)) t.sent[role] = rv.sum;
+}
+// a screen that just connected: its full view, and the starting point for the next changes
+function firstView(t, c) {
+  if (c.actor.role === 'customer') return viewFor(t, c.actor);
+  const view = Engine.view(t.state, c.actor);
+  t.sent = t.sent || {};
+  if (t.sent[c.actor.role]?.v !== view.v) {
+    for (const o of t.clients) if (o !== c && o.actor.role === c.actor.role) o.v = -1; // they get a full view next time
+    t.sent[c.actor.role] = summarize(view);
+  }
+  c.v = view.v;
+  return view;
 }
 function viewFor(t, actor) {
   const r = restaurant(t.id);
@@ -407,8 +459,8 @@ const server = http.createServer(async (req, res) => {
       if (token) { const a = verify(token); if (a?.kind !== 'staff') return send(res, 401, { error: 'Please log in' }); t = tenants.get(a.tenant); actor = { role: a.role }; }
       else { t = liveTenant(q.get('r')); actor = { role: 'customer', table: Number(q.get('table')), key: String(q.get('key') || '') }; }
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
-      res.write(`retry: 2000\ndata: ${JSON.stringify(viewFor(t, actor))}\n\n`);
       const c = { res, actor, token };
+      res.write(`retry: 2000\ndata: ${JSON.stringify(firstView(t, c))}\n\n`);
       t.clients.add(c);
       const ping = setInterval(() => res.write(': ping\n\n'), 25000);
       req.on('close', () => { clearInterval(ping); t.clients.delete(c); });

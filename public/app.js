@@ -106,10 +106,34 @@ function ServerBackend() {
     async publicInfo(tenant) { const r = await fetch('/api/public' + (tenant ? '?r=' + encodeURIComponent(tenant) : '')); return r.json(); },
     connect(actor, onState, onStatus, onAuth) {
       const q = actor.role === 'customer' ? `r=${encodeURIComponent(actor.r || '')}&table=${actor.table}&key=${encodeURIComponent(actor.key)}` : `token=${encodeURIComponent(tok(actor.role))}`;
-      const es = new EventSource('/api/stream?' + q);
-      es.onopen = () => onStatus(true);
-      es.onmessage = (e) => { onStatus(true); onState(JSON.parse(e.data)); };
-      es.onerror = async () => {
+      let es, cur = null, closed = false;
+      // after the first full view, the server sends only what changed; apply it to a copy
+      const apply = (p) => {
+        const next = { ...cur, ...p.set, v: p.v };
+        for (const k of ['orders', 'sales']) if (p[k]) {
+          const m = new Map(cur[k].map((x) => [x.id, x]));
+          for (const id of p[k].rm) m.delete(id);
+          for (const x of p[k].up) m.set(x.id, x);
+          next[k] = [...m.values()];
+        }
+        if (p.logAdd) { const all = (cur.log || []).concat(p.logAdd); next.log = all.slice(Math.max(0, all.length - p.logLen)); }
+        return next;
+      };
+      const open = () => {
+        es = new EventSource('/api/stream?' + q);
+        es.onopen = () => onStatus(true);
+        es.onmessage = (e) => {
+          onStatus(true);
+          const d = JSON.parse(e.data);
+          if (d.patch) {
+            if (!cur || cur.v !== d.patch.from) { es.close(); if (!closed) open(); return; } // out of step: start again with a full view
+            cur = apply(d.patch);
+          } else cur = d;
+          onState(cur);
+        };
+        es.onerror = onErr;
+      };
+      const onErr = async () => {
         onStatus(false);
         const ac = new AbortController();
         try {
@@ -119,7 +143,8 @@ function ServerBackend() {
           else ac.abort();
         } catch { /* offline: EventSource retries */ }
       };
-      return () => es.close();
+      open();
+      return () => { closed = true; es.close(); };
     },
     act(actor, type, p) {
       const body = { type, p };
@@ -538,7 +563,7 @@ function dataSafety() {
     : `<div class="banner wait" style="margin:0 0 12px">${I.bell}Saved in files: ${esc(info.label)}. Safe on a computer you control; on free hosting this is wiped on restart, so connect a database there.</div>`;
   const pts = info?.points || [];
   return `<section class="panel"><h2>Data safety</h2>${where}
-    <h3 style="margin:14px 0 6px;font-size:16px">Restore points</h3><p class="mute" style="margin:0 0 8px">One is made every day and kept for 30 days, and one just before any restore, so a restore can be undone.</p>
+    <h3 style="margin:14px 0 6px;font-size:16px">Restore points</h3><p class="mute" style="margin:0 0 8px">One is made every day. The last 7 days are all kept, then one per week up to 30 days. One is also made just before any restore, so a restore can be undone.</p>
     ${pts.length ? `<div class="stack" style="gap:6px">${pts.slice(0, 12).map((p) => `<div class="itemrow" style="padding:8px 12px"><div class="tx"><b>${new Date(p.at).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })}</b><span>${esc(p.reason)}</span></div><button class="btn soft s" data-a="rpoint" data-id="${esc(p.id)}">Restore</button></div>`).join('')}</div>` : '<p class="empty">No restore points yet.</p>'}
     <h3 style="margin:16px 0 6px;font-size:16px">Backup file</h3><p class="mute" style="margin:0 0 8px">Everything in one file: menu with photos, tables and all orders and sales. PINs are not included, so the file is safer to keep; restoring it keeps the PINs in use. Keep a copy somewhere else, for example once a week.</p>
     <div style="display:flex;gap:10px;flex-wrap:wrap"><button class="btn" data-a="backup">Download backup</button><label class="btn soft" style="cursor:pointer">Restore from file<input type="file" id="restore" accept=".json,application/json" hidden></label></div></section>`;

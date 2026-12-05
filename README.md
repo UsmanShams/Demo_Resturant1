@@ -55,7 +55,7 @@ when a guest scans the QR code on a table.
 Protection in both cases:
 - A change is only confirmed to the staff after it is stored. If the database cannot be reached, the change is refused with a message and nothing is half-saved.
 - If two copies of the server use the same database, neither can overwrite the other's changes.
-- A restore point is made every day and kept for 30 days, plus one before every restore (Owner > Settings > Data safety).
+- A restore point is made every day: all of the last 7 days are kept, then one per week up to 30 days, plus one before every restore (Owner > Settings > Data safety).
 - Owner > Settings > Download backup saves everything, all past orders included, to one file. Keep a copy somewhere else.
 - Orders and sales older than 35 days move to an archive inside the same database, so the system stays fast. They are kept, and included in backups.
 - A damaged data file is never replaced: the server stops and says which backup to use.

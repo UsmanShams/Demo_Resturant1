@@ -234,10 +234,14 @@
       return { v: s.v, settings: { ...s.settings }, categories: s.categories, items: s.items, table: { n: t.n, session: t.session, calls: t.calls, open: !!t.open },
         orders: s.orders.filter((o) => o.table === t.n && o.session === t.session) };
     }
-    const out = { v: s.v, settings: s.settings, categories: s.categories, items: s.items, orders: s.orders, sales: s.sales,
+    // Each portal gets only what it shows: Reception, Kitchen and Waiter the orders of tables in use now,
+    // the Owner the last 31 days (dashboard, orders list). Older data stays on the server and in backups.
+    const cur = new Map(s.tables.map((t) => [t.n, t.session])), live = (o) => cur.get(o.table) === o.session;
+    const since = Date.now() - 31 * 864e5, owner = actor.role === 'owner';
+    const out = { v: s.v, settings: s.settings, categories: s.categories, items: s.items,
+      orders: owner ? s.orders.filter((o) => o.at >= since || live(o)) : s.orders.filter(live), sales: owner ? s.sales.filter((x) => x.at >= since) : [],
       tables: s.tables.map((t) => (actor.role === 'owner' ? t : { n: t.n, session: t.session, calls: t.calls, open: !!t.open })) };
     if (actor.role === 'owner') { out.pins = s.pins; out.log = s.log || []; }
-    if (actor.role === 'kitchen' || actor.role === 'waiter') out.sales = [];
     return out;
   }
 
