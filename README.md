@@ -47,6 +47,18 @@ when a guest scans the QR code on a table.
    The Waiter portal also rings when a guest calls a waiter or asks for the bill, until someone answers.
 6. Reception closes the table when the guests pay. Sales and top sellers show on the Admin dashboard.
 
+## Changing or cancelling an order
+- Until the restaurant confirms it, the guest can change the quantities of their order or cancel it from
+  "Your orders" on their phone. Anything new is simply a new order. Reception sees the change at once.
+- Once the order is confirmed, the guest's phone says to call a waiter. Reception or the Admin then taps the order
+  (Front desk > In progress, the table, or Admin > Orders) and taps Change: change quantities, take items off, add
+  items from the menu, or cancel the order. This works until the table pays, so a dish sent back after it was served
+  can also be taken off the bill.
+- The Kitchen screen rings and shows what changed on the ticket (or that the order was cancelled), the Waiter screen
+  shows it on orders ready to serve, and the guest sees the change on their phone.
+- Every change and cancellation by staff is kept in Admin > Activity, with who made it and the reason if one was given.
+  Cancelled orders are never charged and are counted with rejected ones in the reports.
+
 ## Reports
 - Admin > Reports (each restaurant) and Reports in the super admin portal show any period over the whole history,
   archived orders included: this month, last month, this year, last year, all time, or any dates.
@@ -55,6 +67,8 @@ when a guest scans the QR code on a table.
   CSV files (they open in Excel or Google Sheets).
 - The super admin sees every restaurant side by side (sales, bills, average bill, orders) with the total of all of them,
   and can download that table, or each restaurant by month, as CSV files.
+- Download PDF (both): an A4 report of the period on screen, ready to print or send. It is made on the device itself
+  in about a second, so it also works for long periods and in any language the device can show.
 - The database adds the totals up itself, so a report stays quick with years of orders.
 
 ## Where the data is kept

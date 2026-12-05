@@ -95,6 +95,14 @@ svg.i{width:20px;height:20px;flex:none;fill:none;stroke:currentColor;stroke-widt
 .ord ul{list-style:none;margin:10px 0;padding:0}.ord li{display:flex;gap:10px;padding:5px 0;border-bottom:1px dashed var(--line)}.ord li:last-child{border:0}
 .ord li .q{font-weight:800;min-width:30px}.ord li .nm{flex:1}.ord li small{display:block;color:var(--cooking);font-weight:700}
 .ord .note,.tk .note{background:var(--placed-bg);color:var(--placed);border-radius:10px;padding:6px 10px;font-weight:700;font-size:14px;margin:6px 0}
+.chg{background:var(--placed-bg);color:var(--ink);border-radius:10px;padding:7px 10px;font-size:13px;line-height:1.4;margin:6px 0;display:grid;gap:3px}
+.chg b{color:var(--placed)}
+.tk .tchg{background:var(--alert);color:#fff;border-radius:10px;padding:8px 12px;font-weight:800;font-size:15px;line-height:1.35;display:grid;gap:3px}
+.ocl{display:flex;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid var(--line)}
+.ocl .tx{flex:1;min-width:0}.ocl .tx b{display:block}.ocl .tx span{font-size:13px;color:var(--mute)}
+.ocl.gone .tx b{text-decoration:line-through;color:var(--mute)}.ocl .add{color:var(--dining);font-style:normal;font-weight:800}
+.ocadd{display:flex;gap:8px;margin-top:14px}.ocadd select{flex:1;min-width:0}
+.gacts{display:flex;gap:8px;margin-top:12px}.gacts .btn{flex:1}
 .ord .acts{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}.ord .acts .btn{flex:1 1 auto}
 .ord .foot{display:flex;justify-content:space-between;gap:8px;font-size:14px;color:var(--mute);font-weight:600;margin-top:4px}
 /* kitchen */

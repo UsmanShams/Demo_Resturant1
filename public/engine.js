@@ -1,7 +1,10 @@
 /* Restaurant engine: every rule of the system in one place.
    Used by the server (Node) and by the in-browser demo, so both behave the same.
    Order flow: placed (guest) -> cooking (reception confirms) -> ready (kitchen) -> served (waiter).
-   Reception can reject a placed order and closes the table when the guests pay. */
+   Reception can reject a placed order and closes the table when the guests pay.
+   Changes: the guest can change or cancel an order until the restaurant confirms it; after that Reception or the
+   Admin can change or cancel it until the table pays. A cancelled order is kept as 'rejected' with o.cancelled set,
+   so everything that leaves rejected orders out of bills and totals leaves cancelled ones out too. */
 (function (root, factory) {
   const E = factory();
   if (typeof module === 'object' && module.exports) module.exports = E; else root.Engine = E;
@@ -94,6 +97,7 @@
   const CAN = {
     placeOrder: ['customer'], callWaiter: ['customer'],
     confirmOrder: ['owner', 'reception'], rejectOrder: ['owner', 'reception'], closeTable: ['owner', 'reception'],
+    editOrder: ['customer', 'owner', 'reception'], cancelOrder: ['customer', 'owner', 'reception'],
     markReady: ['owner', 'kitchen'], toggleItem: ['owner', 'kitchen'],
     markServed: ['owner', 'waiter'], ackCall: ['owner', 'waiter', 'reception'], openTable: ['owner', 'waiter', 'reception'],
     saveItem: ['owner'], deleteItem: ['owner'], saveCategory: ['owner'], deleteCategory: ['owner'], moveCategory: ['owner'],
@@ -111,8 +115,21 @@
     }
     const order = () => { const o = s.orders.find((x) => x.id === String(p.id)); if (!o) fail('Order not found'); return o; };
     const step = (o, from, to) => {
-      if (o.status !== from) fail(`Order #${o.id} is already ${o.status === 'cooking' ? 'cooking' : o.status}`);
+      if (o.status !== from) fail(`Order #${o.id} is already ${o.cancelled ? 'cancelled' : o.status}`);
       o.status = to; o.history.push({ s: to, at: now, by: actor.role });
+    };
+    // whether an order can still be changed or cancelled by this person; returns true for the guest
+    const changeable = (o) => {
+      const t = table(s, o.table);
+      if (actor.role === 'customer') {
+        if (o.table !== Number(actor.table) || o.session !== t.session) fail('Order not found');
+        if (o.status === 'rejected') fail(`This order was already ${o.cancelled ? 'cancelled' : 'not accepted'}`);
+        if (o.status !== 'placed') fail('The restaurant has already confirmed this order, so it can no longer be changed here. Please call a waiter.');
+        return true;
+      }
+      if (!t || o.session !== t.session) fail(`Table ${o.table} has already paid, so order #${o.id} can no longer be changed`);
+      if (o.status === 'rejected') fail(`Order #${o.id} was already ${o.cancelled ? 'cancelled' : 'rejected'}`);
+      return false;
     };
     let result = null;
     switch (type) {
@@ -143,6 +160,42 @@
       }
       case 'confirmOrder': step(order(), 'placed', 'cooking'); break;
       case 'rejectOrder': { const o = order(); step(o, 'placed', 'rejected'); o.reason = clean(p.reason, 120) || 'Not available right now'; break; }
+      case 'editOrder': {
+        const o = order(), guest = changeable(o);
+        // p.qty: the new quantity of each line as the person saw them (0 removes it); p.n: how many changes they saw,
+        // so a change made by someone else meanwhile is not overwritten by mistake
+        if (!Array.isArray(p.qty) || p.qty.length !== o.items.length || int(p.n, 0, 1e6) !== (o.changes || []).length) fail('This order has just been changed by someone else. Please look at it again.');
+        if ((o.changes || []).length >= 20) fail('This order has been changed many times already. Please cancel it and order again, or ask the staff.');
+        const items = [], text = [];
+        o.items.forEach((it, i) => {
+          const q = int(p.qty[i], 0, 50); if (q === null) fail('Quantity must be between 0 and 50');
+          if (q) items.push({ ...it, qty: q });
+          if (q !== it.qty) text.push(q ? `${it.name} ${it.qty} → ${q}` : `removed ${it.qty} × ${it.name}`);
+        });
+        const add = guest || !Array.isArray(p.add) ? [] : p.add;
+        if (add.length > 20) fail('Add at most 20 items at a time');
+        for (const l of add) {
+          const it = s.items.find((i) => i.id === l?.itemId);
+          if (!it) fail('Something you added is no longer on the menu');
+          if (!it.available) fail(`${it.name} is sold out`);
+          const q = int(l.qty, 1, 50); if (q === null) fail('Quantity must be between 1 and 50');
+          items.push({ itemId: it.id, name: it.name, price: it.price, qty: q, note: clean(l.note, 120) }); text.push(`added ${q} × ${it.name}`);
+        }
+        if (!text.length) fail('Nothing was changed');
+        if (!items.length) fail('To take everything off, cancel the order instead');
+        if (items.length > 60) fail('That is a very big order. Please split it.');
+        o.items = items;
+        o.changes = [...(o.changes || []), { at: now, by: actor.role, text: text.join(', '), ...(guest ? {} : { reason: clean(p.reason, 120) }) }];
+        result = { text: text.join(', ') };
+        break;
+      }
+      case 'cancelOrder': {
+        const o = order(), guest = changeable(o), was = o.status;
+        o.status = 'rejected'; o.cancelled = actor.role; o.history.push({ s: 'rejected', at: now, by: actor.role });
+        o.reason = guest ? 'Cancelled by the guest' : clean(p.reason, 120) || 'Cancelled by the restaurant';
+        result = { was };
+        break;
+      }
       case 'markReady': step(order(), 'cooking', 'ready'); break;
       case 'markServed': step(order(), 'ready', 'served'); break;
       case 'ackCall': {

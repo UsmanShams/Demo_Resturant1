@@ -121,7 +121,7 @@ const SMALL = ['settings', 'categories', 'items', 'tables', 'pins'];
 function summarize(view) {
   const fp = (arr, f) => new Map((arr || []).map((x) => [x.id, f(x)]));
   const log = view.log || [], last = log[log.length - 1];
-  return { v: view.v, orders: fp(view.orders, (o) => `${o.status}|${o.history.length}|${o.reason || ''}`), sales: fp(view.sales, () => 1),
+  return { v: view.v, orders: fp(view.orders, (o) => `${o.status}|${o.history.length}|${o.reason || ''}|${o.changes?.length || 0}`), sales: fp(view.sales, () => 1),
     small: Object.fromEntries(SMALL.filter((k) => view[k] !== undefined).map((k) => [k, JSON.stringify(view[k])])),
     logLen: log.length, logLast: last ? last.at + '|' + last.what : '' };
 }

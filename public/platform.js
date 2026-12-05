@@ -96,6 +96,10 @@
     switch (type) {
       case 'confirmOrder': return `Confirmed order #${p.id}`;
       case 'rejectOrder': return `Rejected order #${p.id}${p.reason ? ` (${String(p.reason).slice(0, 80)})` : ''}`;
+      case 'editOrder': { const o = after.orders.find((x) => x.id === String(p.id)); const why = o?.changes?.[o.changes.length - 1]?.reason;
+        return `Changed order #${p.id}${o ? ` (table ${o.table})` : ''}: ${String(result?.text || '').slice(0, 200)}${why ? ` (${why})` : ''}`; }
+      case 'cancelOrder': { const o = after.orders.find((x) => x.id === String(p.id));
+        return `Cancelled order #${p.id}${o ? ` (table ${o.table}, ${result?.was === 'served' ? 'already served' : result?.was === 'placed' ? 'not yet confirmed' : result?.was})` : ''}${p.reason ? `: ${String(p.reason).slice(0, 120)}` : ''}`; }
       case 'closeTable': return result?.total ? `Closed table ${p.table}: paid ${after.settings.currency} ${result.total} by ${['cash', 'card', 'online'].includes(p.method) ? p.method : 'cash'}` : `Cleared table ${p.table}`;
       case 'openTable': return `Opened table ${p.table} for guests`;
       case 'toggleItem': { const it = after.items.find((i) => i.id === p.id); return it ? `Marked ${it.name} ${it.available ? 'available' : 'sold out'}` : null; }
