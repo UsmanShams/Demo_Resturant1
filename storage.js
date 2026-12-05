@@ -5,6 +5,8 @@
 //  - Otherwise files in DATA_DIR (good for a computer in the restaurant).
 // Both keep: the live data, photos, daily restore points (30 days) and an archive of
 // orders and sales older than 35 days. A save either fully succeeds or changes nothing.
+// In the database each order and each sale is a row of its own, so a change writes only the
+// orders it touched, not the restaurant's whole history.
 const fs = require('fs');
 const path = require('path');
 
@@ -140,9 +142,9 @@ async function pgStore(url) {
   const pool = new Pool({ connectionString: u.toString(), ssl, max: 4, connectionTimeoutMillis: 20000, idleTimeoutMillis: 30000 });
   pool.on('error', (e) => console.error('Database connection problem:', e.message));
   const q = (sql, args) => pool.query(sql, args);
-  async function tx(fn) {
+  async function tx(fn, begin = 'BEGIN') {
     const c = await pool.connect();
-    try { await c.query('BEGIN'); const r = await fn(c); await c.query('COMMIT'); return r; }
+    try { await c.query(begin); const r = await fn(c); await c.query('COMMIT'); return r; }
     catch (e) { await c.query('ROLLBACK').catch(() => {}); throw e; }
     finally { c.release(); }
   }
@@ -159,27 +161,70 @@ async function pgStore(url) {
     CREATE TABLE IF NOT EXISTS rs_photos (name text PRIMARY KEY, mime text NOT NULL, data bytea NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
     CREATE TABLE IF NOT EXISTS rs_snaps (id bigserial PRIMARY KEY, key text NOT NULL, reason text NOT NULL, taken_at timestamptz NOT NULL DEFAULT now(), data jsonb NOT NULL);
     CREATE INDEX IF NOT EXISTS rs_snaps_key ON rs_snaps (key, taken_at);
-    CREATE TABLE IF NOT EXISTS rs_archive (key text NOT NULL, kind text NOT NULL, id text NOT NULL, at bigint NOT NULL, data jsonb NOT NULL, PRIMARY KEY (key, kind, id));`));
+    CREATE TABLE IF NOT EXISTS rs_archive (key text NOT NULL, kind text NOT NULL, id text NOT NULL, at bigint NOT NULL, data jsonb NOT NULL, PRIMARY KEY (key, kind, id));
+    CREATE TABLE IF NOT EXISTS rs_rows (key text NOT NULL, kind text NOT NULL, id text NOT NULL, at bigint NOT NULL, data jsonb NOT NULL, PRIMARY KEY (key, kind, id));`));
+  // Orders and sales as rows. "saved" holds, per restaurant, the state whose orders and sales the rows match
+  // right now; the next save compares with it and writes only the orders and sales that are new or changed
+  // (the app never changes an order in place: a changed order is a new object). Without it (first save
+  // after a start, or a record from an earlier version that still holds everything in one piece), the rows are
+  // all written again. A record whose rows were written carries rows: true.
+  const saved = new Map();
+  const KINDS = [['order', 'orders'], ['sale', 'sales']];
+  const asRows = (key, s) => key !== 'platform' && Array.isArray(s.orders) && Array.isArray(s.sales);
+  async function putRows(c, table, key, kind, list) {
+    for (let i = 0; i < list.length; i += 2000) {
+      const part = list.slice(i, i + 2000);
+      await c.query(`INSERT INTO ${table} (key, kind, id, at, data) SELECT $1, $2, u.id, u.at, u.data FROM unnest($3::text[], $4::bigint[], $5::jsonb[]) AS u(id, at, data)
+        ON CONFLICT (key, kind, id) DO ${table === 'rs_rows' ? 'UPDATE SET at = EXCLUDED.at, data = EXCLUDED.data' : 'NOTHING'}`,
+      [key, kind, part.map((x) => String(x.id)), part.map((x) => Math.round(Number(x.at)) || 0), part.map((x) => JSON.stringify(x))]);
+    }
+  }
+  async function writeRows(c, key, s) {
+    const before = saved.get(key);
+    if (!before) await c.query('DELETE FROM rs_rows WHERE key = $1', [key]);
+    for (const [kind, field] of KINDS) {
+      const now = s[field];
+      if (!before) { await putRows(c, 'rs_rows', key, kind, now); continue; }
+      const was = new Map(before[field].map((x) => [x.id, x])), up = [];
+      for (const x of now) { if (was.get(x.id) !== x) up.push(x); was.delete(x.id); }
+      if (was.size) await c.query('DELETE FROM rs_rows WHERE key = $1 AND kind = $2 AND id = ANY($3::text[])', [key, kind, [...was.keys()]]);
+      await putRows(c, 'rs_rows', key, kind, up);
+    }
+  }
+  const head = (s) => { const { orders, sales, ...rest } = s; return JSON.stringify({ ...rest, rows: true }); };
   return {
     kind: 'pg',
     label: `PostgreSQL database at ${u.hostname}`,
-    async load(key) { const r = await retry(() => q('SELECT data FROM rs_docs WHERE key = $1', [okKey(key)])); return r.rows[0]?.data || null; },
+    async load(key) {
+      okKey(key);
+      // the record and its rows are read as of one moment, so a save by another server in between cannot mix them
+      return retry(() => tx(async (c) => {
+        const d = (await c.query('SELECT data FROM rs_docs WHERE key = $1', [key])).rows[0]?.data || null;
+        if (!d || !d.rows) { saved.delete(key); return d; }
+        delete d.rows; d.orders = []; d.sales = [];
+        const r = await c.query('SELECT kind, data FROM rs_rows WHERE key = $1 ORDER BY at, length(id), id', [key]);
+        for (const x of r.rows) (x.kind === 'order' ? d.orders : d.sales).push(x.data);
+        saved.set(key, d);
+        return d;
+      }, 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY'));
+    },
     save(key, s, prevV, moved) {
       okKey(key);
+      const rows = asRows(key, s), data = rows ? head(s) : JSON.stringify(s);
       return retry(() => tx(async (c) => {
         if (prevV === null) {
-          const r = await c.query('INSERT INTO rs_docs (key, v, data) VALUES ($1, $2, $3) ON CONFLICT (key) DO NOTHING', [key, s.v, JSON.stringify(s)]);
+          const r = await c.query('INSERT INTO rs_docs (key, v, data) VALUES ($1, $2, $3) ON CONFLICT (key) DO NOTHING', [key, s.v, data]);
           if (!r.rowCount) throw new Conflict('already exists');
+          saved.delete(key);
         } else {
           // only replaces the version this server last saw: two servers can never overwrite each other
-          const r = await c.query('UPDATE rs_docs SET v = $1, data = $2, updated_at = now() WHERE key = $3 AND v = $4', [s.v, JSON.stringify(s), key, prevV]);
+          const r = await c.query('UPDATE rs_docs SET v = $1, data = $2, updated_at = now() WHERE key = $3 AND v = $4', [s.v, data, key, prevV]);
           if (!r.rowCount) throw new Conflict('changed elsewhere');
+          if (saved.get(key)?.v !== prevV) saved.delete(key);
         }
-        if (moved) {
-          for (const o of moved.orders) await c.query(`INSERT INTO rs_archive (key, kind, id, at, data) VALUES ($1, 'order', $2, $3, $4) ON CONFLICT DO NOTHING`, [key, o.id, o.at, JSON.stringify(o)]);
-          for (const x of moved.sales) await c.query(`INSERT INTO rs_archive (key, kind, id, at, data) VALUES ($1, 'sale', $2, $3, $4) ON CONFLICT DO NOTHING`, [key, x.id, x.at, JSON.stringify(x)]);
-        }
-      }));
+        if (rows) await writeRows(c, key, s);
+        if (moved) for (const [kind, field] of KINDS) await putRows(c, 'rs_archive', key, kind, moved[field]);
+      }).then(() => { if (rows) saved.set(key, s); }, (e) => { saved.delete(key); throw e; }));
     },
     async snapshot(key, s, reason) {
       okKey(key);
@@ -224,10 +269,12 @@ async function pgStore(url) {
       if (okKey(key) === 'platform') throw new Error('Bad key');
       await retry(() => tx(async (c) => {
         await c.query('DELETE FROM rs_docs WHERE key = $1', [key]);
+        await c.query('DELETE FROM rs_rows WHERE key = $1', [key]);
         await c.query('DELETE FROM rs_snaps WHERE key = $1', [key]);
         await c.query('DELETE FROM rs_archive WHERE key = $1', [key]);
         if (legacyToo) for (const t of ['rs_state', 'rs_snapshots', 'rs_archive_orders', 'rs_archive_sales']) await c.query(`DROP TABLE IF EXISTS ${t}`);
       }));
+      saved.delete(key);
     },
     close() { return pool.end(); }
   };

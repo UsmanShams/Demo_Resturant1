@@ -60,6 +60,14 @@ Protection in both cases:
 - Orders and sales older than 35 days move to an archive inside the same database, so the system stays fast. They are kept, and included in backups.
 - A damaged data file is never replaced: the server stops and says which backup to use.
 
+Speed with a busy restaurant:
+- In the database, every order and every sale is a row of its own, so a change (a new order, "Food is ready", a paid bill)
+  writes only that order instead of the restaurant's whole history. With 10,000 orders a change takes about 5 ms.
+- Data from an earlier version is converted the first time it changes; nothing needs to be done. This cannot be undone by
+  going back to an earlier version of the app: take a backup file first if you might want to.
+- Pages, scripts and data are sent compressed. A staff screen loads its data once, then receives only what changes
+  (about half a KB per change). The Owner screen of a restaurant with 10,000 orders loads about 250 KB instead of 5.6 MB.
+
 ## Free hosting: Render (app) + Neon (database)
 1. Database: make a free account at neon.tech and create a project. Copy its connection string
    (it starts with `postgresql://` and ends with `?sslmode=require`).

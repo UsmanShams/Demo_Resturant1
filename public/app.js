@@ -105,19 +105,40 @@ function ServerBackend() {
     async logout(role) { delete toks[role]; },
     async publicInfo(tenant) { const r = await fetch('/api/public' + (tenant ? '?r=' + encodeURIComponent(tenant) : '')); return r.json(); },
     connect(actor, onState, onStatus, onAuth) {
-      const q = actor.role === 'customer' ? `r=${encodeURIComponent(actor.r || '')}&table=${actor.table}&key=${encodeURIComponent(actor.key)}` : `token=${encodeURIComponent(tok(actor.role))}`;
-      let es, cur = null, closed = false;
-      // after the first full view, the server sends only what changed; apply it to a copy
-      const apply = (p) => {
-        const next = { ...cur, ...p.set, v: p.v };
+      const staff = actor.role !== 'customer';
+      const q = staff ? `token=${encodeURIComponent(tok(actor.role))}&fetch=1` : `r=${encodeURIComponent(actor.r || '')}&table=${actor.table}&key=${encodeURIComponent(actor.key)}`;
+      let es, cur = null, closed = false, waiting = null;
+      // after the full view, the server sends only what changed; apply it to a copy
+      const apply = (base, p) => {
+        const next = { ...base, ...p.set, v: p.v };
         for (const k of ['orders', 'sales']) if (p[k]) {
-          const m = new Map(cur[k].map((x) => [x.id, x]));
+          const m = new Map(base[k].map((x) => [x.id, x]));
           for (const id of p[k].rm) m.delete(id);
           for (const x of p[k].up) m.set(x.id, x);
           next[k] = [...m.values()];
         }
-        if (p.logAdd) { const all = (cur.log || []).concat(p.logAdd); next.log = all.slice(Math.max(0, all.length - p.logLen)); }
+        if (p.logAdd) { const all = (base.log || []).concat(p.logAdd); next.log = all.slice(Math.max(0, all.length - p.logLen)); }
         return next;
+      };
+      const signedOut = () => { closed = true; es.close(); delete toks[actor.role]; onAuth(); };
+      // a staff screen's full view comes compressed from /api/view; changes that arrive meanwhile wait, then apply on top
+      const load = async () => {
+        if (waiting) return;
+        waiting = [];
+        for (;;) {
+          try {
+            const r = await fetch('/api/view', { headers: { Authorization: 'Bearer ' + tok(actor.role) }, cache: 'no-store' });
+            if (closed) return;
+            if (r.status === 401) { waiting = null; return signedOut(); }
+            if (!r.ok) throw new Error('view');
+            let v = await r.json(), gap = false;
+            if (closed) return;
+            for (const p of waiting) { if (p.v <= v.v) continue; if (p.from !== v.v) { gap = true; break; } v = apply(v, p); }
+            waiting = null; cur = v; onState(cur);
+            if (gap) return load(); // missed a step: load again
+            return;
+          } catch { if (closed) return; onStatus(false); await new Promise((ok) => setTimeout(ok, 3000)); }
+        }
       };
       const open = () => {
         es = new EventSource('/api/stream?' + q);
@@ -125,9 +146,12 @@ function ServerBackend() {
         es.onmessage = (e) => {
           onStatus(true);
           const d = JSON.parse(e.data);
+          if (d.reload) return void load();
           if (d.patch) {
-            if (!cur || cur.v !== d.patch.from) { es.close(); if (!closed) open(); return; } // out of step: start again with a full view
-            cur = apply(d.patch);
+            if (waiting) return void waiting.push(d.patch);
+            if (!cur || d.patch.v <= cur.v) return;
+            if (cur.v !== d.patch.from) { load(); waiting.push(d.patch); return; } // out of step: load the full view again
+            cur = apply(cur, d.patch);
           } else cur = d;
           onState(cur);
         };
@@ -138,8 +162,8 @@ function ServerBackend() {
         const ac = new AbortController();
         try {
           const r = await fetch('/api/stream?' + q, { signal: ac.signal });
-          if (r.status === 401 && actor.role !== 'customer') { es.close(); delete toks[actor.role]; onAuth(); }
-          else if (r.status === 404 && actor.role === 'customer') { es.close(); onState({ error: (await r.json().catch(() => ({}))).error || 'This restaurant was not found.', settings: S?.settings }); }
+          if (r.status === 401 && staff) signedOut();
+          else if (r.status === 404 && !staff) { es.close(); onState({ error: (await r.json().catch(() => ({}))).error || 'This restaurant was not found.', settings: S?.settings }); }
           else ac.abort();
         } catch { /* offline: EventSource retries */ }
       };

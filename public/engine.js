@@ -274,11 +274,22 @@
   }
 
   /* Runs an action on a copy and returns the new state, so a failed action changes nothing. */
+  /* A copy to change. Orders and sales are never changed in place except the one order an action names,
+     so the others are shared with the previous state instead of copied: an action stays fast however long
+     the history is, and the server can tell exactly which orders changed. */
+  function copy(s, p) {
+    const { orders, sales, ...rest } = s;
+    const c = JSON.parse(JSON.stringify(rest));
+    c.orders = orders.slice(); c.sales = sales.slice();
+    const i = p && p.id !== undefined ? c.orders.findIndex((o) => o.id === String(p.id)) : -1;
+    if (i >= 0) c.orders[i] = JSON.parse(JSON.stringify(c.orders[i]));
+    return c;
+  }
   function run(s, actor, type, p, now) {
-    const next = JSON.parse(JSON.stringify(s));
+    const next = copy(s, p);
     const result = apply(next, actor, type, p, now);
     return { state: next, result };
   }
 
-  return { run, ROLES, THEMES, STATUS, LABEL, seed, apply, view, tableStatus, sessionOrders, orderTotal, demoData, rnd };
+  return { run, copy, ROLES, THEMES, STATUS, LABEL, seed, apply, view, tableStatus, sessionOrders, orderTotal, demoData, rnd };
 });

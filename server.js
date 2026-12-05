@@ -14,6 +14,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const zlib = require('zlib');
 try {
   for (const line of fs.readFileSync(path.join(__dirname, '.env'), 'utf8').replace(/^﻿/, '').split(/\r?\n/)) {
     const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
@@ -49,10 +50,15 @@ async function saveDoc(key, cur, next, moved) {
   }
 }
 async function commit(t, next, moved) {
-  try { t.state = await saveDoc(t.id, t.state, next, moved); }
-  catch (e) { if (e.fresh) { t.state = e.fresh; push(t); } throw e; }
+  try { t.state = settle(await saveDoc(t.id, t.state, next, moved)); }
+  catch (e) { if (e.fresh) { t.state = settle(e.fresh); push(t); } throw e; }
   push(t);
 }
+// Saved orders and sales are never changed in place (a changed order is a new object), so a change copies only
+// what it touches and the database writes only those orders. Freezing them makes any mistake fail loudly
+// instead of being missed.
+const freeze = (x) => { if (x && typeof x === 'object' && !Object.isFrozen(x)) { Object.freeze(x); for (const v of Object.values(x)) freeze(v); } return x; };
+function settle(s) { for (const o of s.orders) if (!Object.isFrozen(o)) freeze(o); for (const x of s.sales) if (!Object.isFrozen(x)) freeze(x); return s; }
 const platBox = {};
 async function commitPlat(next) {
   next.v = plat.v + 1;
@@ -60,6 +66,7 @@ async function commitPlat(next) {
   catch (e) { if (e.fresh) plat = e.fresh; throw e; }
 }
 const clone = (x) => JSON.parse(JSON.stringify(x));
+const copy = (s) => Engine.copy(s); // a restaurant's data to change: everything but the orders and sales, which are shared
 
 /* ---------- passwords and signed sign-in tokens (they survive restarts) ---------- */
 function hashPw(pw) { const salt = crypto.randomBytes(16).toString('hex'); return { salt, hash: crypto.scryptSync(pw, salt, 32).toString('hex') }; }
@@ -106,9 +113,10 @@ function totpOk(secret, code) { // a code works once, within about 30 seconds ei
 }
 
 /* ---------- live clients ----------
-   A screen gets its full view once when it connects. After that, each change sends only what changed
-   (orders and sales that are new or moved on, and any other part that is different), so a busy restaurant's
-   staff screens stay fast and the hosting's bandwidth goes much further. Guests' views are small and sent whole. */
+   A staff screen loads its full view once, compressed, from /api/view (the stream tells it when). After that,
+   each change sends only what changed (orders and sales that are new or moved on, and any other part that is
+   different), so a busy restaurant's staff screens stay fast and the hosting's bandwidth goes much further.
+   Guests' views are small and sent whole on the stream. */
 const SMALL = ['settings', 'categories', 'items', 'tables', 'pins'];
 function summarize(view) {
   const fp = (arr, f) => new Map((arr || []).map((x) => [x.id, f(x)]));
@@ -133,36 +141,50 @@ function diff(prev, next, view) {
   }
   return patch;
 }
-// one view per portal per change, shared by every screen of that portal
+// The current view of a portal, made once per change and shared by its screens. Its compressed copy for
+// /api/view is kept only for a short while (it can be large).
+function staffView(t, role) {
+  const vc = t.views || (t.views = {});
+  let h = vc[role];
+  if (!h || h.v !== t.state.v) h = vc[role] = { v: t.state.v, view: Engine.view(t.state, { role }) };
+  return h;
+}
+function viewBytes(h, gz) {
+  if (!h.body) { h.body = Buffer.from(JSON.stringify(h.view)); h.gz = null; setTimeout(() => { h.body = h.gz = null; }, 20000).unref(); }
+  if (gz && !h.gz) h.gz = gzip(h.body);
+  return h;
+}
+// one patch per portal per change, shared by every screen of that portal
 function roleView(t, role, cache) {
   if (cache[role]) return cache[role];
-  const view = Engine.view(t.state, { role }), sum = summarize(view), prev = t.sent?.[role];
-  const out = { view, sum, full: `data: ${JSON.stringify(view)}\n\n`, prevV: prev?.v, patch: prev ? `data: ${JSON.stringify({ patch: diff(prev, sum, view) })}\n\n` : null };
-  return (cache[role] = out);
+  const { view } = staffView(t, role), sum = summarize(view), prev = t.sent?.[role];
+  let full;
+  return (cache[role] = { sum, prevV: prev?.v, patch: prev ? `data: ${JSON.stringify({ patch: diff(prev, sum, view) })}\n\n` : null, full: () => full || (full = `data: ${JSON.stringify(view)}\n\n`) });
 }
+const RELOAD = `data: {"reload":1}\n\n`; // "load your full view again"
 function push(t) {
   const cache = {};
   for (const c of t.clients) {
     if (c.token && !verify(c.token)) { c.res.end(); t.clients.delete(c); continue; }
     if (c.actor.role === 'customer') { c.res.write(`data: ${JSON.stringify(viewFor(t, c.actor))}\n\n`); continue; }
     const rv = roleView(t, c.actor.role, cache);
-    c.res.write(rv.patch && c.v === rv.prevV ? rv.patch : rv.full);
+    c.res.write(rv.patch && c.v === rv.prevV ? rv.patch : c.fetch ? RELOAD : rv.full());
     c.v = rv.sum.v;
   }
   t.sent = t.sent || {};
   for (const [role, rv] of Object.entries(cache)) t.sent[role] = rv.sum;
 }
-// a screen that just connected: its full view, and the starting point for the next changes
+// a screen that just connected: guests get their view, staff the signal to load theirs; and the starting point for the next changes
 function firstView(t, c) {
-  if (c.actor.role === 'customer') return viewFor(t, c.actor);
-  const view = Engine.view(t.state, c.actor);
+  if (c.actor.role === 'customer') return JSON.stringify(viewFor(t, c.actor));
+  const { view } = staffView(t, c.actor.role);
   t.sent = t.sent || {};
   if (t.sent[c.actor.role]?.v !== view.v) {
-    for (const o of t.clients) if (o !== c && o.actor.role === c.actor.role) o.v = -1; // they get a full view next time
+    for (const o of t.clients) if (o !== c && o.actor.role === c.actor.role) o.v = -1; // they load their full view again next time
     t.sent[c.actor.role] = summarize(view);
   }
   c.v = view.v;
-  return view;
+  return c.fetch ? '{"reload":1}' : JSON.stringify(view); // a screen still running the app from before an update gets its view on the stream
 }
 function viewFor(t, actor) {
   const r = restaurant(t.id);
@@ -175,10 +197,18 @@ function endTenantClients(t) { for (const c of t.clients) if (c.token) { c.res.e
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.webmanifest': 'application/manifest+json' };
 const HEAD = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'same-origin', 'X-Frame-Options': 'SAMEORIGIN',
   'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'self'" };
+// Answers larger than 1 KB are compressed when the browser accepts it (all do): JSON shrinks to about a tenth.
+const gzip = (buf) => new Promise((ok, no) => zlib.gzip(buf, { level: 6 }, (e, z) => (e ? no(e) : ok(z))));
+function reply(res, code, body, headers, zipped) {
+  if (res.hsts) headers['Strict-Transport-Security'] = 'max-age=31536000';
+  if (body.length <= 1024) { res.writeHead(code, headers); return res.end(body); }
+  headers.Vary = 'Accept-Encoding';
+  if (!res.gz) { res.writeHead(code, { ...headers, 'Content-Length': body.length }); return res.end(body); }
+  res.writeHead(code, { ...headers, 'Content-Encoding': 'gzip' });
+  (zipped || gzip(body)).then((z) => res.end(z), () => res.destroy());
+}
 function send(res, code, obj, extra = {}) {
-  if (res.hsts) extra = { 'Strict-Transport-Security': 'max-age=31536000', ...extra };
-  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...HEAD, ...extra });
-  res.end(JSON.stringify(obj));
+  reply(res, code, Buffer.from(JSON.stringify(obj)), { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...HEAD, ...extra });
 }
 function readBody(req, limit = 900000) {
   return new Promise((ok, no) => {
@@ -211,13 +241,31 @@ async function photoAsDataUrl(img) {
   return ph ? `data:${ph.mime};base64,${Buffer.from(ph.buf).toString('base64')}` : null;
 }
 const validState = (s, pinsOptional) => s && s.settings && Array.isArray(s.items) && Array.isArray(s.categories) && Array.isArray(s.tables) && Array.isArray(s.orders) && Array.isArray(s.sales) && (pinsOptional || s.pins);
-function file(res, base, rel) {
-  const f = path.normalize(path.join(base, rel));
+// The app's files: read and compressed once (until the file changes), with a tag so a browser that already
+// has the current version gets a short "not modified" instead of the file again.
+const statics = new Map(), ZIP = new Set(['.html', '.js', '.css', '.svg', '.webmanifest', '.json']);
+function file(req, res, base, rel) {
+  const f = path.normalize(path.join(base, rel)), nf = () => { res.writeHead(404, { 'Content-Type': 'text/plain' }); res.end('Not found'); };
   if (!f.startsWith(base + path.sep)) return send(res, 403, { error: 'Forbidden' });
-  fs.readFile(f, (err, data) => {
-    if (err) { res.writeHead(404, { 'Content-Type': 'text/plain' }); return res.end('Not found'); }
-    res.writeHead(200, { 'Content-Type': TYPES[path.extname(f)] || 'application/octet-stream', 'Cache-Control': 'no-cache', ...HEAD, ...(res.hsts ? { 'Strict-Transport-Security': 'max-age=31536000' } : {}) });
-    res.end(data);
+  fs.stat(f, (err, st) => {
+    if (err || !st.isFile()) return nf();
+    const go = (c) => {
+      const zip = !!(res.gz && c.gz), tag = `"${c.tag}${zip ? '-gz' : ''}"`;
+      const h = { 'Content-Type': TYPES[path.extname(f)] || 'application/octet-stream', 'Cache-Control': 'no-cache', ETag: tag, ...(c.gz ? { Vary: 'Accept-Encoding' } : {}), ...HEAD, ...(res.hsts ? { 'Strict-Transport-Security': 'max-age=31536000' } : {}) };
+      if (String(req.headers['if-none-match'] || '').split(',').some((x) => x.trim().replace(/^W\//, '') === tag)) { res.writeHead(304, h); return res.end(); }
+      const body = zip ? c.gz : c.body;
+      res.writeHead(200, { ...h, ...(zip ? { 'Content-Encoding': 'gzip' } : {}), 'Content-Length': body.length });
+      res.end(req.method === 'HEAD' ? undefined : body);
+    };
+    const c = statics.get(f);
+    if (c && c.mtime === st.mtimeMs && c.size === st.size) return go(c);
+    fs.readFile(f, (e, data) => {
+      if (e) return nf();
+      const n = { mtime: st.mtimeMs, size: st.size, body: data, tag: crypto.createHash('sha1').update(data).digest('base64url').slice(0, 16),
+        gz: ZIP.has(path.extname(f)) && data.length > 1024 ? zlib.gzipSync(data, { level: 9 }) : null };
+      if (data.length < 3e6) statics.set(f, n);
+      go(n);
+    });
   });
 }
 // Wrong passwords, PINs and codes are limited twice:
@@ -261,7 +309,7 @@ function liveTenant(id) {
 
 // Writes one line to a restaurant's activity log (never stops what is being done if it fails).
 function logT(t, who, what) {
-  return serial(t, async () => { const next = clone(t.state); Platform.addLog(next, who, what); next.v += 1; await commit(t, next); }).catch((e) => console.error('Activity log not saved:', e.message));
+  return serial(t, async () => { const next = copy(t.state); Platform.addLog(next, who, what); next.v += 1; await commit(t, next); }).catch((e) => console.error('Activity log not saved:', e.message));
 }
 function logP(what) {
   return serial(platBox, async () => { const next = clone(plat); Platform.addLog(next, 'admin', what); await commitPlat(next); }).catch((e) => console.error('Activity log not saved:', e.message));
@@ -293,7 +341,7 @@ async function housekeeping() {
         const cut = Date.now() - ARCHIVE_AFTER, live = new Map(t.state.tables.map((x) => [x.n, x.session]));
         const orders = t.state.orders.filter((o) => o.at < cut && live.get(o.table) !== o.session), sales = t.state.sales.filter((x) => x.at < cut);
         if (orders.length || sales.length) {
-          const next = clone(t.state), oid = new Set(orders.map((o) => o.id)), sid = new Set(sales.map((x) => x.id));
+          const next = copy(t.state), oid = new Set(orders.map((o) => o.id)), sid = new Set(sales.map((x) => x.id));
           next.orders = next.orders.filter((o) => !oid.has(o.id)); next.sales = next.sales.filter((x) => !sid.has(x.id)); next.v += 1;
           await commit(t, next, { orders, sales });
         }
@@ -344,7 +392,7 @@ async function updateRestaurant(p) {
     else if (!nr.hash) throw userErr('Set a password so the restaurant can sign in');
     if (d.details.name !== t.state.settings.name || p.logo !== undefined) {
       await serial(t, async () => {
-        const s = clone(t.state); s.settings.name = d.details.name;
+        const s = copy(t.state); s.settings.name = d.details.name;
         if (p.logo === null) s.settings.logo = null;
         else if (p.logo) { const h = { logo: p.logo }; await storePhoto(h, 'logo'); s.settings.logo = h.logo; }
         s.v += 1; await commit(t, s);
@@ -390,6 +438,7 @@ async function purgeRestaurant(p) {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x'), p = url.pathname, q = url.searchParams;
   res.hsts = req.headers['x-forwarded-proto'] === 'https';
+  res.gz = /\bgzip\b/.test(req.headers['accept-encoding'] || '');
   try {
     if (p === '/api/public' && req.method === 'GET') {
       const id = q.get('r') || plat.defaultTenant, t = id && tenants.get(id), r = t && restaurant(id);
@@ -459,12 +508,18 @@ const server = http.createServer(async (req, res) => {
       if (token) { const a = verify(token); if (a?.kind !== 'staff') return send(res, 401, { error: 'Please log in' }); t = tenants.get(a.tenant); actor = { role: a.role }; }
       else { t = liveTenant(q.get('r')); actor = { role: 'customer', table: Number(q.get('table')), key: String(q.get('key') || '') }; }
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
-      const c = { res, actor, token };
-      res.write(`retry: 2000\ndata: ${JSON.stringify(firstView(t, c))}\n\n`);
+      const c = { res, actor, token, fetch: q.get('fetch') === '1' };
+      res.write(`retry: 2000\ndata: ${firstView(t, c)}\n\n`);
       t.clients.add(c);
       const ping = setInterval(() => res.write(': ping\n\n'), 25000);
       req.on('close', () => { clearInterval(ping); t.clients.delete(c); });
       return;
+    }
+    if (p === '/api/view' && req.method === 'GET') { // a staff screen's full view (compressed); then the stream sends the changes
+      const a = staffOf(req, q);
+      if (!a) return send(res, 401, { error: 'Please log in again' });
+      const h = viewBytes(staffView(tenants.get(a.tenant), a.role), res.gz);
+      return reply(res, 200, h.body, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...HEAD }, h.gz);
     }
     if (p === '/api/act' && req.method === 'POST') {
       const b = await readBody(req);
@@ -489,14 +544,14 @@ const server = http.createServer(async (req, res) => {
     /* owner: data safety */
     if (p === '/api/backup' && req.method === 'GET') {
       const t = ownerOf(req, q, 'download a backup');
-      const copy = clone(t.state), old = await store.archived(t.id);
-      copy.orders = [...old.orders.filter((o) => !copy.orders.some((x) => x.id === o.id)), ...copy.orders];
-      copy.sales = [...old.sales.filter((o) => !copy.sales.some((x) => x.id === o.id)), ...copy.sales];
-      for (const it of copy.items) it.img = await photoAsDataUrl(it.img);
-      copy.settings.logo = await photoAsDataUrl(copy.settings.logo);
-      delete copy.pins; // a backup file never holds the PINs; restoring one keeps the PINs in use
+      const s = t.state, old = await store.archived(t.id), oid = new Set(s.orders.map((o) => o.id)), sid = new Set(s.sales.map((x) => x.id));
+      const { pins, ...out } = s; // a backup file never holds the PINs; restoring one keeps the PINs in use
+      out.orders = [...old.orders.filter((o) => !oid.has(o.id)), ...s.orders];
+      out.sales = [...old.sales.filter((x) => !sid.has(x.id)), ...s.sales];
+      out.items = await Promise.all(s.items.map(async (it) => ({ ...it, img: await photoAsDataUrl(it.img) })));
+      out.settings = { ...s.settings, logo: await photoAsDataUrl(s.settings.logo) };
       logT(t, 'owner', 'Downloaded a backup file');
-      return send(res, 200, { backup: 'restaurant-system', at: Date.now(), state: copy }, { 'Content-Disposition': `attachment; filename="restaurant-backup-${new Date().toISOString().slice(0, 10)}.json"` });
+      return send(res, 200, { backup: 'restaurant-system', at: Date.now(), state: out }, { 'Content-Disposition': `attachment; filename="restaurant-backup-${new Date().toISOString().slice(0, 10)}.json"` });
     }
     if (p === '/api/restore' && req.method === 'POST') {
       const t = ownerOf(req, q, 'restore a backup');
@@ -578,8 +633,8 @@ const server = http.createServer(async (req, res) => {
       return res.end(Buffer.from(ph.buf));
     }
     if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, { error: 'Method not allowed' });
-    if (p === '/' || /^\/t\/\d+$/.test(p) || /^\/r\/[a-z0-9-]+\/t\/\d+$/.test(p)) return file(res, PUB, 'index.html');
-    return file(res, PUB, decodeURIComponent(p).slice(1));
+    if (p === '/' || /^\/t\/\d+$/.test(p) || /^\/r\/[a-z0-9-]+\/t\/\d+$/.test(p)) return file(req, res, PUB, 'index.html');
+    return file(req, res, PUB, decodeURIComponent(p).slice(1));
   } catch (e) {
     if (!e.user) console.error(e);
     if (!res.headersSent) send(res, e.status || 400, { error: e.user ? e.message : 'Something went wrong. Nothing was changed.', code: e.code });
@@ -615,7 +670,7 @@ const server = http.createServer(async (req, res) => {
   for (const r of plat.restaurants) {
     const s = await store.load(r.id);
     if (!validState(s)) throw new Error(`The data of restaurant ${r.id} is missing or not in the expected format. It was NOT replaced.`);
-    tenants.set(r.id, { id: r.id, state: s, clients: new Set() });
+    tenants.set(r.id, { id: r.id, state: settle(s), clients: new Set() });
   }
   if (plat.admin && /^(yes|true|1)$/i.test(process.env.SUPERADMIN_RESET || '')) {
     const u = (process.env.SUPERADMIN_USERNAME || '').trim().toLowerCase(), pw = process.env.SUPERADMIN_PASSWORD || '';
