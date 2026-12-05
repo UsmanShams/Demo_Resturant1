@@ -9,6 +9,7 @@
 // orders it touched, not the restaurant's whole history.
 const fs = require('fs');
 const path = require('path');
+const Platform = require('./public/platform.js');
 
 const KEEP_DAYS = 30;
 const today = () => new Date().toISOString().slice(0, 10);
@@ -98,6 +99,16 @@ function fileStore(dir) {
       return JSON.parse(fs.readFileSync(path.join(w.bk, id), 'utf8'));
     },
     async archived(key) { return readArchive(where(key).ar); },
+    // report totals over the whole history: the live data (given) and the archive files, each order counted once
+    async tally(keys, opts, liveFor) {
+      const out = new Map();
+      for (const key of keys) {
+        const live = liveFor(key), old = readArchive(where(key).ar);
+        const skip = new Set([...live.orders.map((o) => 'o' + o.id), ...live.sales.map((x) => 's' + x.id)]);
+        out.set(key, Platform.mergeTally(Platform.tally(live.orders, live.sales, opts), Platform.tally(old.orders, old.sales, opts, skip)));
+      }
+      return out;
+    },
     async putPhoto(name, mime, buf) { writeSafe(path.join(IMG, name), buf); },
     async getPhoto(name) {
       const f = path.join(IMG, path.basename(name));
@@ -162,13 +173,14 @@ async function pgStore(url) {
     CREATE TABLE IF NOT EXISTS rs_snaps (id bigserial PRIMARY KEY, key text NOT NULL, reason text NOT NULL, taken_at timestamptz NOT NULL DEFAULT now(), data jsonb NOT NULL);
     CREATE INDEX IF NOT EXISTS rs_snaps_key ON rs_snaps (key, taken_at);
     CREATE TABLE IF NOT EXISTS rs_archive (key text NOT NULL, kind text NOT NULL, id text NOT NULL, at bigint NOT NULL, data jsonb NOT NULL, PRIMARY KEY (key, kind, id));
-    CREATE TABLE IF NOT EXISTS rs_rows (key text NOT NULL, kind text NOT NULL, id text NOT NULL, at bigint NOT NULL, data jsonb NOT NULL, PRIMARY KEY (key, kind, id));`));
+    CREATE TABLE IF NOT EXISTS rs_rows (key text NOT NULL, kind text NOT NULL, id text NOT NULL, at bigint NOT NULL, data jsonb NOT NULL, PRIMARY KEY (key, kind, id));
+    CREATE INDEX IF NOT EXISTS rs_archive_at ON rs_archive (key, kind, at);`));
   // Orders and sales as rows. "saved" holds, per restaurant, the state whose orders and sales the rows match
   // right now; the next save compares with it and writes only the orders and sales that are new or changed
   // (the app never changes an order in place: a changed order is a new object). Without it (first save
   // after a start, or a record from an earlier version that still holds everything in one piece), the rows are
   // all written again. A record whose rows were written carries rows: true.
-  const saved = new Map();
+  const saved = new Map(), inline = new Set(); // inline: records still in the earlier one-piece form
   const KINDS = [['order', 'orders'], ['sale', 'sales']];
   const asRows = (key, s) => key !== 'platform' && Array.isArray(s.orders) && Array.isArray(s.sales);
   async function putRows(c, table, key, kind, list) {
@@ -200,7 +212,7 @@ async function pgStore(url) {
       // the record and its rows are read as of one moment, so a save by another server in between cannot mix them
       return retry(() => tx(async (c) => {
         const d = (await c.query('SELECT data FROM rs_docs WHERE key = $1', [key])).rows[0]?.data || null;
-        if (!d || !d.rows) { saved.delete(key); return d; }
+        if (!d || !d.rows) { saved.delete(key); if (d && asRows(key, d)) inline.add(key); return d; }
         delete d.rows; d.orders = []; d.sales = [];
         const r = await c.query('SELECT kind, data FROM rs_rows WHERE key = $1 ORDER BY at, length(id), id', [key]);
         for (const x of r.rows) (x.kind === 'order' ? d.orders : d.sales).push(x.data);
@@ -224,7 +236,34 @@ async function pgStore(url) {
         }
         if (rows) await writeRows(c, key, s);
         if (moved) for (const [kind, field] of KINDS) await putRows(c, 'rs_archive', key, kind, moved[field]);
-      }).then(() => { if (rows) saved.set(key, s); }, (e) => { saved.delete(key); throw e; }));
+      }).then(() => { if (rows) { saved.set(key, s); inline.delete(key); } }, (e) => { saved.delete(key); throw e; }));
+    },
+    inline: (key) => inline.has(key),
+    // Report totals over the whole history, counted by the database: only the totals travel, not the orders.
+    // The live rows and the archive are read as of one moment; an order in both is counted once.
+    async tally(keys, opts) {
+      const P = Platform, out = new Map(keys.map((k) => [k, P.blankTally()]));
+      const fmt = opts.by === 'month' ? 'YYYY-MM' : 'YYYY-MM-DD', off = -(opts.tz || 0) * 60000;
+      const src = (kind) => `(SELECT key, at, data FROM rs_rows WHERE key = ANY($1) AND kind = '${kind}' AND at >= $2 AND at < $3
+        UNION ALL SELECT a.key, a.at, a.data FROM rs_archive a WHERE a.key = ANY($1) AND a.kind = '${kind}' AND a.at >= $2 AND a.at < $3
+          AND NOT EXISTS (SELECT 1 FROM rs_rows r WHERE r.key = a.key AND r.kind = '${kind}' AND r.id = a.id)) s`;
+      const period = `to_char(to_timestamp((s.at + $4) / 1000.0) AT TIME ZONE 'UTC', '${fmt}')`;
+      const args = [keys, opts.from, opts.to, off];
+      await retry(() => tx(async (c) => {
+        for (const t of out.values()) Object.assign(t, P.blankTally()); // a retry starts again from zero
+        const sales = await c.query(`SELECT s.key, ${period} AS k, s.data->>'method' AS m, count(*)::int AS n, coalesce(sum((s.data->>'total')::numeric), 0)::float8 AS total,
+          coalesce(sum((s.data->>'subtotal')::numeric), 0)::float8 AS sub, coalesce(sum((s.data->>'tax')::numeric), 0)::float8 AS tax FROM ${src('sale')} GROUP BY 1, 2, 3`, args);
+        for (const r of sales.rows) P.addSales(out.get(r.key), r.k, r.m, r.n, r.total, r.sub, r.tax);
+        const orders = await c.query(`SELECT s.key, ${period} AS k, s.data->>'status' = 'rejected' AS rej, count(*)::int AS n FROM ${src('order')} GROUP BY 1, 2, 3`, args);
+        for (const r of orders.rows) P.addOrders(out.get(r.key), r.k, r.n, r.rej);
+        if (!opts.detail) return;
+        const hours = await c.query(`SELECT s.key, ((s.at + $4) % 86400000) / 3600000 AS h, count(*)::int AS n FROM ${src('order')} WHERE s.data->>'status' <> 'rejected' GROUP BY 1, 2`, args);
+        for (const r of hours.rows) out.get(r.key).hours[Number(r.h)] += r.n;
+        const items = await c.query(`SELECT s.key, i->>'name' AS name, sum((i->>'qty')::numeric)::float8 AS qty, sum((i->>'qty')::numeric * (i->>'price')::numeric)::float8 AS value
+          FROM ${src('order')} CROSS JOIN LATERAL jsonb_array_elements(s.data->'items') i WHERE s.data->>'status' <> 'rejected' GROUP BY 1, 2`, args.slice(0, 3));
+        for (const r of items.rows) P.addItem(out.get(r.key), r.name, r.qty, r.value);
+      }, 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY'));
+      return out;
     },
     async snapshot(key, s, reason) {
       okKey(key);

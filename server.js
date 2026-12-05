@@ -299,7 +299,7 @@ setInterval(() => { const old = Date.now() - 864e5; for (const [k, f] of fails) 
 const ip = (req) => { const x = String(req.headers['x-forwarded-for'] || '').split(',').map((v) => v.trim()).filter(Boolean); return x.length ? x[x.length - 1] : req.socket.remoteAddress || ''; };
 
 function staffOf(req, q) { const a = verify(bearer(req) || q.get('token')); return a?.kind === 'staff' ? a : null; }
-function ownerOf(req, q, what) { const a = staffOf(req, q); if (a?.role !== 'owner') throw userErr(`Only the owner can ${what}`, 401); return tenants.get(a.tenant); }
+function ownerOf(req, q, what) { const a = staffOf(req, q); if (a?.role !== 'owner') throw userErr(`Only the Admin portal can ${what}`, 401); return tenants.get(a.tenant); }
 function adminOf(req) { if (verify(bearer(req))?.kind !== 'admin') throw userErr('Please sign in again', 401); }
 function liveTenant(id) {
   const t = tenants.get(id || plat.defaultTenant || ''), r = t && restaurant(t.id);
@@ -351,6 +351,12 @@ async function housekeeping() {
     await serial(platBox, () => store.snapshot('platform', plat, 'daily'));
     await store.sweepPhotos(usedPhotos());
   } catch (e) { console.error('Daily tidy-up will retry later:', e.message); }
+}
+
+// Report totals over the whole history (live data and archive) of some restaurants
+async function tallies(ids, opts) {
+  try { return await store.tally(ids, opts, (id) => tenants.get(id).state); }
+  catch (e) { console.error('Report failed:', e.message); throw userErr('Could not read the history right now. Please try again in a moment.', 503); }
 }
 
 /* ---------- super admin ---------- */
@@ -560,6 +566,11 @@ const server = http.createServer(async (req, res) => {
       await replaceAll(t, b.state, 'Restored the data from a backup file');
       return send(res, 200, { ok: true });
     }
+    if (p === '/api/report' && req.method === 'GET') { // the restaurant's totals for any period, over its whole history
+      const t = ownerOf(req, q, 'see reports'), opts = Platform.reportOpts(Object.fromEntries(q), 'day', true);
+      const tl = (await tallies([t.id], opts)).get(t.id);
+      return send(res, 200, { ...Platform.report(tl, opts), currency: t.state.settings.currency });
+    }
     if (p === '/api/storage' && req.method === 'GET') {
       const t = ownerOf(req, q, 'see this');
       return send(res, 200, { kind: store.kind, label: store.label, points: await store.snapshots(t.id) });
@@ -574,13 +585,19 @@ const server = http.createServer(async (req, res) => {
     }
     if (p === '/api/owner/signout-all' && req.method === 'POST') {
       const t = ownerOf(req, q, 'do this');
-      await serial(platBox, () => { const next = clone(plat); const r = next.restaurants.find((x) => x.id === t.id); r.pv = (r.pv || 1) + 1; Platform.addLog(next, 'admin', `${r.details.name}: the owner signed out every device`); return commitPlat(next); });
+      await serial(platBox, () => { const next = clone(plat); const r = next.restaurants.find((x) => x.id === t.id); r.pv = (r.pv || 1) + 1; Platform.addLog(next, 'admin', `${r.details.name}: the restaurant's Admin portal signed out every device`); return commitPlat(next); });
       logT(t, 'owner', 'Signed out every device');
       endTenantClients(t);
       return send(res, 200, { ok: true });
     }
     /* super admin */
     if (p === '/api/admin/overview' && req.method === 'GET') { adminOf(req); return send(res, 200, overview(Number(q.get('tz')) || 0)); }
+    if (p === '/api/admin/report' && req.method === 'GET') { // every restaurant's totals for any period, by month
+      adminOf(req);
+      const opts = Platform.reportOpts(Object.fromEntries(q), 'month', false);
+      const list = plat.restaurants.filter((r) => r.status !== 'deleted' && tenants.has(r.id)), tl = await tallies(list.map((r) => r.id), opts);
+      return send(res, 200, { from: opts.from, to: opts.to, restaurants: list.map((r) => { const st = tenants.get(r.id).state.settings; return { id: r.id, name: st.name, logo: st.logo || null, status: r.status, currency: st.currency, ...Platform.report(tl.get(r.id), opts) }; }) });
+    }
     if (p === '/api/admin/restaurant' && req.method === 'POST') {
       adminOf(req);
       const b = await readBody(req);
@@ -671,6 +688,12 @@ const server = http.createServer(async (req, res) => {
     const s = await store.load(r.id);
     if (!validState(s)) throw new Error(`The data of restaurant ${r.id} is missing or not in the expected format. It was NOT replaced.`);
     tenants.set(r.id, { id: r.id, state: settle(s), clients: new Set() });
+  }
+  // data from an earlier version: store its orders as rows now, so reports can count them
+  for (const t of tenants.values()) {
+    if (!store.inline?.(t.id)) continue;
+    try { await serial(t, async () => { const next = copy(t.state); next.v += 1; await commit(t, next); }); console.log(`Converted the data of ${t.state.settings.name} to the faster layout.`); }
+    catch (e) { console.error(`Could not convert the data of ${t.id} yet (it will be on its next change):`, e.message); }
   }
   if (plat.admin && /^(yes|true|1)$/i.test(process.env.SUPERADMIN_RESET || '')) {
     const u = (process.env.SUPERADMIN_USERNAME || '').trim().toLowerCase(), pw = process.env.SUPERADMIN_PASSWORD || '';

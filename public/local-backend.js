@@ -2,7 +2,7 @@
    browser (localStorage) and tabs/frames stay in sync with BroadcastChannel. */
 (() => {
   'use strict';
-  const E = window.Engine, P = window.Platform, PK = 'rt_demo_platform_v2', RK = (id) => 'rt_demo_r_' + id;
+  const E = window.Engine, P = window.Platform, PK = 'rt_demo_platform_v3', RK = (id) => 'rt_demo_r_' + id;
   const mem = {};
   const read = (k) => { try { const v = localStorage.getItem(k); if (v) return JSON.parse(v); } catch { /* storage off */ } return mem[k] || null; };
   const write = (k, v) => { mem[k] = v; try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* storage full or off */ } };
@@ -10,10 +10,26 @@
   const fail = (msg, extra) => { throw Object.assign(new Error(msg), extra || {}); };
 
   function seedRestaurant(name, theme, shift) {
-    const s = E.seed(); E.demoData(s);
+    const s = E.seed(); E.demoData(s); history(s);
     s.settings.name = name; s.settings.logo = null; if (theme) s.settings.theme = theme;
     if (shift) { s.sales.forEach((x) => { x.total = Math.round(x.total * shift); }); }
     return s;
+  }
+  // about 13 months of quieter past days, growing over time, so the Reports screen has history to show
+  function history(s, now = Date.now()) {
+    const orders = [], sales = [], tax = s.settings.taxRate;
+    let i = 0;
+    for (let d = 400; d >= 9; d--) {
+      const n = 1 + Math.floor((400 - d) / 130) + (d % 3 === 0 ? 1 : 0);
+      for (let k = 0; k < n; k++) {
+        const at = now - d * 864e5 - (now % 864e5) + (12 + ((k * 3 + d) % 10)) * 3600e3 + ((d * 7 + k * 13) % 60) * 60000, id = 'h' + (++i), t = 1 + ((d + k) % 6);
+        const items = [0, 1, 2].slice(0, 1 + ((d + k) % 3)).map((j) => { const it = s.items[(d * 3 + k * 5 + j * 7) % s.items.length]; return { itemId: it.id, name: it.name, price: it.price, qty: 1 + ((d + j) % 2), note: '' }; });
+        const sub = items.reduce((a, x) => a + x.qty * x.price, 0), rejected = (d + k) % 23 === 0;
+        orders.push({ id, table: t, session: -i, items, note: '', status: rejected ? 'rejected' : 'served', at, history: [{ s: 'placed', at, by: 'customer' }, { s: rejected ? 'rejected' : 'served', at: at + 1500000, by: rejected ? 'reception' : 'waiter' }], ...(rejected ? { reason: 'Not available right now' } : {}) });
+        if (!rejected) sales.push({ id: 's' + id, table: t, session: -i, at: at + 3000000, subtotal: sub, tax: Math.round(sub * tax), total: sub + Math.round(sub * tax), method: ['cash', 'card', 'cash', 'online'][(d + k) % 4], orders: [id] });
+      }
+    }
+    s.orders = orders.concat(s.orders); s.sales = sales.concat(s.sales);
   }
   function fresh() {
     const plat = { admin: { username: 'admin', password: 'admin123', pv: 1 }, defaultTenant: 'crunch-corner', restaurants: [
@@ -167,6 +183,17 @@
     reset() { localStorage.removeItem('rt_demo_acct'); for (const r of plat.restaurants) localStorage.removeItem(RK(r.id)); localStorage.removeItem(PK); try { sessionStorage.clear(); } catch { /* storage off */ } bc?.postMessage(1); location.hash = ''; location.reload(); },
     // super admin
     async overview() { await delay(); needAdmin(); return overview(); },
+    async report(r) {
+      await delay(); if (!pinOk('owner')) fail('Please log in again', { auth: true });
+      const s = st(acct.tenant), o = P.reportOpts(r, 'day', true);
+      return { ...P.report(P.tally(s.orders, s.sales, o), o), currency: s.settings.currency };
+    },
+    async adminReport(r) {
+      await delay(); needAdmin();
+      const o = P.reportOpts(r, 'month', false);
+      return { from: o.from, to: o.to, restaurants: plat.restaurants.filter((x) => x.status !== 'deleted').map((x) => { const s = st(x.id);
+        return { id: x.id, name: s.settings.name, logo: s.settings.logo || null, status: x.status, currency: s.settings.currency, ...P.report(P.tally(s.orders, s.sales, o), o) }; }) };
+    },
     async createRestaurant(p) {
       await delay(); needAdmin();
       const d = P.checkDetails(p, true, plat.restaurants.filter((r) => r.status !== 'deleted'));

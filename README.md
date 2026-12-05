@@ -1,7 +1,7 @@
 # Restaurant QR Ordering Platform
 
 A super admin registers restaurants. Each restaurant gets its own sign-in, its own four staff portals
-(Owner, Reception, Kitchen, Waiter), its own menu, tables, QR codes and data, plus a guest menu that opens
+(Admin, Reception, Kitchen, Waiter), its own menu, tables, QR codes and data, plus a guest menu that opens
 when a guest scans the QR code on a table.
 
 ## Signing in
@@ -13,7 +13,7 @@ when a guest scans the QR code on a table.
   best seller, contact details), and buttons to register a restaurant (details, logo, username, password, number of tables),
   edit it, reset its password, pause its access, or remove it (removed restaurants can be restored).
 - A restaurant signs in, chooses a portal, and enters that portal's PIN. The PIN is asked every time a portal is opened.
-  Starting PINs: owner 1111, reception 2222, kitchen 3333, waiter 4444. Change them in Owner > Settings.
+  Starting PINs: Admin 1111, Reception 2222, Kitchen 3333, Waiter 4444. Change them in Admin > Settings.
 - Pausing a restaurant or changing its password signs its staff out at once. Guests of a paused restaurant cannot order.
 - Upgrading from the single-restaurant version: the existing restaurant, its data and its printed QR codes are kept.
   It appears in the super admin portal as the first restaurant: edit it to give it a username and password.
@@ -26,10 +26,10 @@ when a guest scans the QR code on a table.
 - Two-step sign-in for the super admin (Account > Turn on): signing in also needs a 6-digit code from an
   authenticator app such as Google Authenticator or Microsoft Authenticator.
 - "Keep me signed in on this device" is off by default: the sign-in then ends when the browser closes (or after 12 hours).
-  Owner > Settings > "Sign out every device" ends every sign-in of the restaurant at once.
-- Owner > Settings > "Staff open each table before guests can order": a photo of a QR code taken earlier cannot be used
+  Admin > Settings > "Sign out every device" ends every sign-in of the restaurant at once.
+- Admin > Settings > "Staff open each table before guests can order": a photo of a QR code taken earlier cannot be used
   to order from elsewhere. A table also accepts at most 3 orders waiting for confirmation.
-- Activity logs: Owner > Activity (sign-ins, wrong PINs and passwords, menu, price, PIN and table changes, payments,
+- Activity logs: Admin > Activity (sign-ins, wrong PINs and passwords, menu, price, PIN and table changes, payments,
   backups and restores) and Super admin > Activity (sign-ins and every change to restaurants).
 - Backup files contain no PINs. Restoring one keeps the PINs in use.
 - Super admin > Removed > "Delete forever" permanently deletes a removed restaurant and all its data.
@@ -39,13 +39,23 @@ when a guest scans the QR code on a table.
 - Also: use strong, unique passwords, change the starting PINs, and turn on two-step sign-in for your Render, Neon and GitHub accounts.
 
 ## How it works
-1. Owner > Menu: add categories (Starters, Drinks, ...) and items with photos.
-2. Owner > Tables & QR: enter how many tables you have, print the QR codes and put one on each table.
+1. Admin > Menu: add categories (Starters, Drinks, ...) and items with photos.
+2. Admin > Tables & QR: enter how many tables you have, print the QR codes and put one on each table.
 3. A guest scans the code, orders and follows the order live. They can call a waiter or ask for the bill.
 4. Reception confirms the order (the bell rings until they do) and it goes to the Kitchen as "Cooking".
 5. The Kitchen rings for each new ticket, then taps "Food is ready". The Waiter portal is alerted and serves it.
    The Waiter portal also rings when a guest calls a waiter or asks for the bill, until someone answers.
-6. Reception closes the table when the guests pay. Sales and top sellers show on the Owner dashboard.
+6. Reception closes the table when the guests pay. Sales and top sellers show on the Admin dashboard.
+
+## Reports
+- Admin > Reports (each restaurant) and Reports in the super admin portal show any period over the whole history,
+  archived orders included: this month, last month, this year, last year, all time, or any dates.
+- A restaurant sees its sales, bills, average bill, orders, items sold, sales by day, month or year, top selling items,
+  how guests paid, sales by day of the week and the busiest hours. It can download sales by day and all items as
+  CSV files (they open in Excel or Google Sheets).
+- The super admin sees every restaurant side by side (sales, bills, average bill, orders) with the total of all of them,
+  and can download that table, or each restaurant by month, as CSV files.
+- The database adds the totals up itself, so a report stays quick with years of orders.
 
 ## Where the data is kept
 - With a database (recommended for hosting): set DATABASE_URL to a PostgreSQL connection address.
@@ -55,8 +65,8 @@ when a guest scans the QR code on a table.
 Protection in both cases:
 - A change is only confirmed to the staff after it is stored. If the database cannot be reached, the change is refused with a message and nothing is half-saved.
 - If two copies of the server use the same database, neither can overwrite the other's changes.
-- A restore point is made every day: all of the last 7 days are kept, then one per week up to 30 days, plus one before every restore (Owner > Settings > Data safety).
-- Owner > Settings > Download backup saves everything, all past orders included, to one file. Keep a copy somewhere else.
+- A restore point is made every day: all of the last 7 days are kept, then one per week up to 30 days, plus one before every restore (Admin > Settings > Data safety).
+- Admin > Settings > Download backup saves everything, all past orders included, to one file. Keep a copy somewhere else.
 - Orders and sales older than 35 days move to an archive inside the same database, so the system stays fast. They are kept, and included in backups.
 - A damaged data file is never replaced: the server stops and says which backup to use.
 
@@ -66,7 +76,7 @@ Speed with a busy restaurant:
 - Data from an earlier version is converted the first time it changes; nothing needs to be done. This cannot be undone by
   going back to an earlier version of the app: take a backup file first if you might want to.
 - Pages, scripts and data are sent compressed. A staff screen loads its data once, then receives only what changes
-  (about half a KB per change). The Owner screen of a restaurant with 10,000 orders loads about 250 KB instead of 5.6 MB.
+  (about half a KB per change). The Admin screen of a restaurant with 10,000 orders loads about 250 KB instead of 5.6 MB.
 
 ## Free hosting: Render (app) + Neon (database)
 1. Database: make a free account at neon.tech and create a project. Copy its connection string
@@ -79,7 +89,7 @@ Speed with a busy restaurant:
    - Environment: add `DATABASE_URL` with the Neon connection string. Never put it in the code.
 4. Render gives an address like https://restaurant-system-xxxx.onrender.com. Open it: the first time it asks for
    the setup code from Render's Logs tab and creates the super admin.
-5. In the super admin portal, register each restaurant. The restaurant signs in, opens Owner, checks
+5. In the super admin portal, register each restaurant. The restaurant signs in, opens Admin, checks
    Settings > Data safety says "Saved in a database", changes the PINs, and prints the QR codes from Tables & QR.
 
 Free plan notes: the Render app sleeps after 15 minutes without visitors and takes up to a minute to wake.

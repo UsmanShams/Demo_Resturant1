@@ -10,7 +10,7 @@ const LS = {
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* storage off */ } },
   del(k) { try { localStorage.removeItem(k); } catch { /* storage off */ } }
 };
-const ROLE = { owner: 'Owner', reception: 'Reception', kitchen: 'Kitchen', waiter: 'Waiter' };
+const ROLE = { owner: 'Admin', reception: 'Reception', kitchen: 'Kitchen', waiter: 'Waiter' }; // the restaurant's Admin portal is the role 'owner' inside
 const P = (d) => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${d}</svg>`;
 const I = {
   owner: P('<path d="M3 21h18M5 21V10l7-6 7 6v11"/><path d="M9 21v-6h6v6"/>'),
@@ -22,6 +22,7 @@ const I = {
   qr: P('<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM20 14v.01M14 20h.01M17 20h4v-3"/>'),
   menu: P('<path d="M4 6h16M4 12h16M4 18h10"/>'),
   chart: P('<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>'),
+  report: P('<path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5M9.5 17v-3M12.5 17v-6M15.5 17v-2"/>'),
   gear: P('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>'),
   list: P('<path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/>'),
   out: P('<path d="M15 4h4a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-4M10 17l5-5-5-5M15 12H3"/>'),
@@ -182,6 +183,8 @@ function ServerBackend() {
       setTimeout(() => URL.revokeObjectURL(url), 5000);
     },
     async storageInfo() { return (await ownerGet('/api/storage')).json(); },
+    async report(r) { return (await ownerGet('/api/report?' + new URLSearchParams(r))).json(); },
+    adminReport(r) { return adminCall('GET', '/api/admin/report?' + new URLSearchParams(r)); },
     async restorePoint(id) { await post('/api/restore-point', { id }, tok('owner')); },
     async restore(text) { await post('/api/restore', text, tok('owner')); },
     async signoutAll() { await post('/api/owner/signout-all', {}, tok('owner')); },
@@ -359,7 +362,7 @@ function render() {
 document.addEventListener('input', (e) => { if (e.target.closest('#main')) e.target.dataset.touched = '1'; });
 
 /* ---------- sign in, first-time setup, portal chooser ---------- */
-const demoHint = () => (B.mode === 'local' ? `<div class="demo-cred"><b>Demo sign-ins</b><span>Super admin: <code>admin</code> / <code>admin123</code></span><span>Restaurant: <code>crunch</code> / <code>crunch123</code></span><span>Portal PINs: owner 1111 · reception 2222 · kitchen 3333 · waiter 4444</span></div>` : '');
+const demoHint = () => (B.mode === 'local' ? `<div class="demo-cred"><b>Demo sign-ins</b><span>Super admin: <code>admin</code> / <code>admin123</code></span><span>Restaurant: <code>crunch</code> / <code>crunch123</code></span><span>Portal PINs: Admin 1111 · reception 2222 · kitchen 3333 · waiter 4444</span></div>` : '');
 function renderSignin(err) {
   document.title = 'Sign in';
   $('#app').innerHTML = `<div class="auth"><div class="authcard"><div class="pi">${I.owner}</div><h1>Sign in</h1>
@@ -391,9 +394,9 @@ function renderChooser() {
   $('#app').innerHTML = `<div class="land"><div class="landtop"><div class="brand">${mark(st)}<b style="font-size:18px">${esc(st.name)}</b></div><button class="btn soft s" data-a="signout">${I.out} Sign out</button></div>
     <h1>Choose a portal</h1>
     <p class="lead">Each portal asks for its own PIN every time it is opened.</p>
-    <div class="portals">${card('owner', 'Menu, tables and QR codes, theme, sales and best sellers')}${card('reception', 'Confirm new orders, watch tables, take payment')}${card('kitchen', 'Cooking tickets with timers, mark food ready')}${card('waiter', 'Calls and bill requests from tables, food ready to serve')}</div>
+    <div class="portals">${card('owner', 'Menu, tables and QR codes, theme, sales, reports and best sellers')}${card('reception', 'Confirm new orders, watch tables, take payment')}${card('kitchen', 'Cooking tickets with timers, mark food ready')}${card('waiter', 'Calls and bill requests from tables, food ready to serve')}</div>
     ${B.mode === 'local' ? `<div class="guests"><h2 style="font-size:20px">Try it as a guest</h2><p class="mute" style="margin:4px 0 0">Each button opens what a guest sees after scanning that table's QR code.</p><div class="row">${B.links().map((t) => `<a class="btn soft" href="${esc(B.guestLink(t))}">Table ${t.n}</a>`).join('')}</div>
-      <p class="hint" style="margin-top:14px">Demo PINs: owner 1111 · reception 2222 · kitchen 3333 · waiter 4444</p></div>` : ''}</div>`;
+      <p class="hint" style="margin-top:14px">Demo PINs: Admin 1111 · Reception 2222 · Kitchen 3333 · Waiter 4444</p></div>` : ''}</div>`;
 }
 
 /* ---------- login ---------- */
@@ -433,7 +436,7 @@ function shell(nav, body) {
   const r = route.view, st = S.settings;
   const lockBar = soundOn(r) && audioLocked() && r !== 'owner' ? `<div class="soundbar"><span>${I.sndOn} Sound is off until you tap: turn it on so the bell can ring</span><button class="btn s" data-a="unlock">Turn on sound</button></div>` : '';
   return `<header class="bar"><div class="in2"><div class="brand">${mark(st)}<div><b>${esc(st.name)}</b><small>${ROLE[r]} portal</small></div></div>
-    <nav class="nav">${nav.map(([h, label, icon, n]) => `<a href="#${h}" class="${('#' + h) === (location.hash || '#' + r) ? 'on' : ''}">${I[icon]}${label}${n ? `<span class="n">${n}</span>` : ''}</a>`).join('')}</nav>
+    <nav class="nav">${nav.map(([h, label, icon, n]) => `<a href="#${h}" class="${('#' + h) === (location.hash || '#' + r) ? 'on' : ''}">${I[icon]}${SHORT[label] ? `<span class="tl long">${label}</span><span class="tl short">${SHORT[label]}</span>` : label}${n ? `<span class="n">${n}</span>` : ''}</a>`).join('')}</nav>
     <div class="tools"><span class="live${online ? '' : ' off'}">${online ? 'Live' : 'Reconnecting'}</span>
     <button class="ib" data-a="sound" title="${soundOn(r) ? 'Mute alerts' : 'Turn alerts on'}" aria-label="${soundOn(r) ? 'Mute alerts' : 'Turn alerts on'}">${soundOn(r) ? I.sndOn : I.sndOff}</button>
     <button class="ib" data-a="logout" title="Log out" aria-label="Log out">${I.out}</button></div></div></header>
@@ -508,12 +511,14 @@ function waiterView() {
 }
 
 /* ---------- owner ---------- */
+// shorter names for the phone tab bar, where seven tabs share a narrow screen
+const SHORT = { Dashboard: 'Home', 'Tables & QR': 'Tables' };
 function ownerView() {
   const placed = openOrders('placed').length;
-  const nav = [['owner', 'Dashboard', 'chart'], ['owner-tables', 'Tables & QR', 'qr'], ['owner-menu', 'Menu', 'menu'], ['owner-orders', 'Orders', 'list', placed], ['owner-activity', 'Activity', 'refresh'], ['owner-settings', 'Settings', 'gear']];
+  const nav = [['owner', 'Dashboard', 'chart'], ['owner-tables', 'Tables & QR', 'qr'], ['owner-menu', 'Menu', 'menu'], ['owner-orders', 'Orders', 'list', placed], ['owner-reports', 'Reports', 'report'], ['owner-activity', 'Activity', 'refresh'], ['owner-settings', 'Settings', 'gear']];
   const t = route.tab;
   if (t !== 'settings') ui.storage = undefined;
-  return shell(nav, t === 'tables' ? ownerTables() : t === 'menu' ? ownerMenu() : t === 'orders' ? ownerOrders() : t === 'activity' ? `<div class="head"><h1>Activity</h1></div><p class="mute" style="margin-top:-8px">Sign-ins, wrong PINs and passwords, and every change made in the portals, newest first.</p>${logList(S.log)}` : t === 'settings' ? ownerSettings() : ownerDash());
+  return shell(nav, t === 'tables' ? ownerTables() : t === 'menu' ? ownerMenu() : t === 'orders' ? ownerOrders() : t === 'reports' ? ownerReports() : t === 'activity' ? `<div class="head"><h1>Activity</h1></div><p class="mute" style="margin-top:-8px">Sign-ins, wrong PINs and passwords, and every change made in the portals, newest first.</p>${logList(S.log)}` : t === 'settings' ? ownerSettings() : ownerDash());
 }
 function ownerDash() {
   const day0 = startOfDay(), range = ui.ownerRange, from = range === 'today' ? day0 : range === 'week' ? day0 - 6 * 864e5 : day0 - 29 * 864e5;
@@ -541,6 +546,136 @@ function ownerDash() {
       <section class="panel"><h2>Sales, last 7 days</h2><div class="cols">${days.map((d, i) => `<div><span class="v num">${d.v ? (d.v >= 1000 ? (d.v / 1000).toFixed(1) + 'k' : d.v) : ''}</span><i class="${i === 6 ? 'today' : ''}" style="height:${(d.v / mx * 100).toFixed(1)}%"></i>${new Date(d.a).toLocaleDateString([], { weekday: 'short' })}</div>`).join('')}</div>
       <div class="bars" style="margin-top:14px">${methods.map(([m, v]) => `<div class="row"><span>${m[0].toUpperCase() + m.slice(1)}</span><span class="track"><i style="width:${revenue ? (v / revenue * 100).toFixed(1) : 0}%"></i></span><span class="num nowrap">${money(v)}</span></div>`).join('')}</div></section></div>
     <section class="panel"><h2>Tables right now</h2>${tableGrid()}</section>`;
+}
+/* ---------- reports: any period over the whole history (restaurant Admin portal and super admin) ---------- */
+const PERIODS = [['month', 'This month'], ['lastmonth', 'Last month'], ['year', 'This year'], ['lastyear', 'Last year'], ['all', 'All time'], ['custom', 'Choose dates']];
+const rep = { owner: { k: 'month', a: '', b: '' }, admin: { k: 'month', a: '', b: '' } }; // the chosen period and the loaded report of each
+const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+function periodRange(p) { // local midnights; the end is not included
+  const n = new Date(), y = n.getFullYear(), m = n.getMonth(), D = (a, b = 0, c = 1) => new Date(a, b, c);
+  let a = D(y, m), b = D(y, m + 1);
+  if (p.k === 'lastmonth') { a = D(y, m - 1); b = D(y, m); }
+  else if (p.k === 'year') { a = D(y); b = D(y + 1); }
+  else if (p.k === 'lastyear') { a = D(y - 1); b = D(y); }
+  else if (p.k === 'all') { a = D(2000); b = D(y + 1); }
+  else if (p.k === 'custom' && p.a && p.b && p.b >= p.a) { a = new Date(p.a + 'T00:00'); const t = new Date(p.b + 'T00:00'); b = D(t.getFullYear(), t.getMonth(), t.getDate() + 1); }
+  return { from: a.getTime(), to: b.getTime() };
+}
+function periodName(p, r) {
+  const f = new Date(r.from), t = new Date(r.to - 1), dm = { day: 'numeric', month: 'short', year: 'numeric' };
+  if (p.k === 'all') return 'all time';
+  if (p.k === 'year' || p.k === 'lastyear') return String(f.getFullYear());
+  if (p.k === 'month' || p.k === 'lastmonth') return f.toLocaleDateString([], { month: 'long', year: 'numeric' });
+  return `${f.toLocaleDateString([], dm)} to ${t.toLocaleDateString([], dm)}`;
+}
+// the report for the chosen period; loads it when the period changed or it is more than 2 minutes old
+function reportFor(who) {
+  const p = rep[who], r = periodRange(p), key = `${r.from}-${r.to}`;
+  if (!p.loading && (p.dataKey !== key || Date.now() - p.at > 120000)) loadReport(who, key, r);
+  return p.dataKey === key ? p.data : null;
+}
+async function loadReport(who, key, r) {
+  const p = rep[who];
+  p.loading = true; p.err = '';
+  try { const d = await (who === 'owner' ? B.report(r_(r)) : B.adminReport(r_(r))); p.data = d; p.dataKey = key; p.at = Date.now(); }
+  catch (e) { p.err = e.message; p.at = Date.now(); p.dataKey = p.dataKey === key ? key : null; if (e.signin) { toast('Please sign in again', true); location.replace('#'); } }
+  p.loading = false;
+  if (who === 'owner' && route?.view === 'owner' && route.tab === 'reports' && S && !S.error) render();
+  if (who === 'admin' && route?.view === 'admin' && route.tab === 'reports') renderAdmin();
+}
+const r_ = (r) => ({ from: r.from, to: r.to, tz: new Date().getTimezoneOffset() });
+function periodPicker(who) {
+  const p = rep[who];
+  return `<div class="rpick"><div class="nav">${PERIODS.map(([k, l]) => `<a href="#" data-a="rper" data-w="${who}" data-k="${k}" class="${p.k === k ? 'on' : ''}">${l}</a>`).join('')}</div>
+    ${p.k === 'custom' ? `<form class="rdates" data-f="rdates" data-w="${who}"><label><span class="mute sm">From</span><input class="in" type="date" id="rp-a" value="${esc(p.da ?? p.a)}" required></label><label><span class="mute sm">To</span><input class="in" type="date" id="rp-b" value="${esc(p.db ?? p.b)}" required></label><button class="btn s">Show</button></form>` : ''}</div>`;
+}
+const nf = (n) => Math.round(n || 0).toLocaleString('en-US');
+const short = (v) => (v >= 1e6 ? (v / 1e6).toFixed(1) + 'M' : v >= 1e3 ? (v / 1e3).toFixed(1) + 'k' : String(Math.round(v)));
+function colChart(points) { // points: [{ label, v, title, hi }]
+  const mx = Math.max(1, ...points.map((x) => x.v)), many = points.length > 14, step = Math.ceil(points.length / 12);
+  return `<div class="cols${many ? ' many' : ''}">${points.map((x, i) => `<div title="${esc(x.title)}">${many ? '' : `<span class="v num">${x.v ? short(x.v) : ''}</span>`}<i class="${x.hi ? 'today' : ''}" style="height:${(x.v / mx * 100).toFixed(1)}%"></i><span class="lb">${!many || i % step === 0 ? esc(x.label) : ''}</span></div>`).join('')}</div>`;
+}
+// sales over the period as bars: by day (up to 62 days), by month (up to 3 years) or by year
+function salesSeries(periods, r, fmt, monthsOnly) {
+  const first = periods[0]?.k, now = new Date();
+  let a = new Date(r.from), b = new Date(Math.min(r.to, new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime()));
+  if (first && a.getFullYear() <= 2000) a = new Date(+first.slice(0, 4), (+first.slice(5, 7) || 1) - 1, +first.slice(8, 10) || 1); // all time: from the first order
+  if (b <= a) b = new Date(r.to);
+  const days = (b - a) / 864e5, months = (b.getFullYear() - a.getFullYear()) * 12 + b.getMonth() - a.getMonth() + 1;
+  const unit = days <= 62 && !monthsOnly ? 'day' : months <= 36 ? 'month' : 'year', len = { day: 10, month: 7, year: 4 }[unit];
+  const sum = new Map();
+  for (const x of periods) { const k = x.k.slice(0, len), v = sum.get(k) || { total: 0, bills: 0, orders: 0 }; v.total += x.total; v.bills += x.bills; v.orders += x.orders; sum.set(k, v); }
+  const out = [], today = ymd(now);
+  for (let d = new Date(a.getFullYear(), unit === 'year' ? 0 : a.getMonth(), unit === 'day' ? a.getDate() : 1); d < b; unit === 'day' ? d.setDate(d.getDate() + 1) : unit === 'month' ? d.setMonth(d.getMonth() + 1) : d.setFullYear(d.getFullYear() + 1)) {
+    const k = ymd(d).slice(0, len), v = sum.get(k) || { total: 0, bills: 0, orders: 0 };
+    const label = unit === 'day' ? String(d.getDate()) : unit === 'month' ? d.toLocaleDateString([], months > 12 ? { month: 'short', year: '2-digit' } : { month: 'short' }) : String(d.getFullYear());
+    const name = unit === 'day' ? d.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' }) : unit === 'month' ? d.toLocaleDateString([], { month: 'long', year: 'numeric' }) : String(d.getFullYear());
+    out.push({ k, label, v: v.total, title: `${name}: ${fmt(v.total)} · ${nf(v.bills)} bills · ${nf(v.orders)} orders`, hi: today.startsWith(k) });
+  }
+  return { unit, points: out };
+}
+function downloadCsv(name, rows) {
+  const cell = (v) => { if (typeof v === 'number') return String(Math.round(v * 100) / 100); let t = String(v ?? ''); if (/^[=+\-@\t\r]/.test(t)) t = "'" + t; return /[",\n\r]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
+  const url = URL.createObjectURL(new Blob(['\uFEFF' + rows.map((r) => r.map(cell).join(',')).join('\r\n')], { type: 'text/csv;charset=utf-8' })), a = document.createElement('a');
+  a.href = url; a.download = name; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+const csvName = (what, r, p) => (p.k === 'all' ? `${what}-all-time.csv` : `${what}-${ymd(new Date(r.from))}-to-${ymd(new Date(r.to - 1))}.csv`);
+function reportWait(who) {
+  const p = rep[who];
+  return p.err ? `<p class="empty">${esc(p.err)} <button class="btn s" data-a="rreload" data-w="${who}" style="margin-left:6px">Try again</button></p>` : '<p class="empty">Loading the report…</p>';
+}
+function ownerReports() {
+  const p = rep.owner, d = reportFor('owner'), r = periodRange(p), name = periodName(p, r);
+  const head = `<div class="head"><h1>Reports</h1></div>${periodPicker('owner')}`;
+  if (!d) return head + reportWait('owner');
+  if (!d.bills && !d.orders && !d.rejected) return head + `<p class="empty">No orders or bills ${p.k === 'all' ? 'yet' : 'in ' + esc(name)}.</p>`;
+  const ser = salesSeries(d.periods, r, money), unitName = { day: 'day', month: 'month', year: 'year' }[ser.unit];
+  const top = d.items.slice(0, 10), tmx = Math.max(1, ...top.map((x) => x.qty));
+  const hours = d.hours.map((v, h) => ({ label: String(h), v, title: `${String(h).padStart(2, '0')}:00 to ${String((h + 1) % 24).padStart(2, '0')}:00: ${nf(v)} orders` }));
+  const wk = [1, 2, 3, 4, 5, 6, 0].map((i) => { const w = d.weekdays[i], nm = new Date(2024, 0, 7 + i).toLocaleDateString([], { weekday: 'long' }); return { label: nm.slice(0, 3), v: w.total, title: `${nm}s: ${money(w.total)} · ${nf(w.orders)} orders` }; });
+  return `${head}<p class="mute rnote">${esc(name[0].toUpperCase() + name.slice(1))} · every order and bill, archived ones included${p.loading ? ' · updating…' : ''}</p>
+    <div class="kpis"><div class="kpi"><small>Sales</small><b class="num">${money(d.total)}</b><em>${nf(d.bills)} bills paid</em></div>
+      <div class="kpi"><small>Average bill</small><b class="num">${money(d.avg)}</b><em>Tax ${money(d.tax)}</em></div>
+      <div class="kpi"><small>Orders</small><b class="num">${nf(d.orders)}</b><em>${nf(d.rejected)} rejected</em></div>
+      <div class="kpi"><small>Items sold</small><b class="num">${nf(d.qty)}</b><em>${d.items.length} different</em></div></div>
+    <section class="panel" style="margin-bottom:18px"><h2>Sales by ${unitName}</h2>${colChart(ser.points)}</section>
+    <div class="grid2" style="margin-bottom:18px"><section class="panel"><h2>Top selling items</h2>
+      ${top.length ? `<div class="bars rbars">${top.map((x, i) => `<div class="row"><span><b>${i + 1}.</b> ${esc(x.name)}</span><span class="track"><i style="width:${(x.qty / tmx * 100).toFixed(1)}%"></i></span><span class="num nowrap"><b>${nf(x.qty)}</b> sold · ${money(x.value)}</span></div>`).join('')}</div>` : '<p class="empty">No items sold.</p>'}</section>
+      <section class="panel"><h2>How guests paid</h2><div class="bars rbars">${['cash', 'card', 'online'].map((m) => { const v = d.methods[m]; return `<div class="row"><span>${m[0].toUpperCase() + m.slice(1)} <span class="mute sm">${nf(v.n)} bills</span></span><span class="track"><i style="width:${d.total ? (v.total / d.total * 100).toFixed(1) : 0}%"></i></span><span class="num nowrap">${money(v.total)}</span></div>`; }).join('')}</div>
+      <h2 style="margin-top:22px">Sales by day of the week</h2>${colChart(wk)}</section></div>
+    <section class="panel" style="margin-bottom:18px"><h2>Busiest hours <span class="mute sm" style="font-weight:600">orders placed, by hour of the day</span></h2>${colChart(hours)}</section>
+    <div class="rdl-btns"><button class="btn soft" data-a="rcsv" data-k="days">${I.list} Download sales by day (CSV)</button><button class="btn soft" data-a="rcsv" data-k="items">${I.list} Download all items (CSV)</button></div>`;
+}
+function ownerCsv(k) {
+  const d = rep.owner.data, r = periodRange(rep.owner); if (!d) return;
+  if (k === 'items') return downloadCsv(csvName('items', r, rep.owner), [['Item', 'Quantity sold', `Value (${cur()})`], ...d.items.map((x) => [x.name, x.qty, x.value])]);
+  downloadCsv(csvName('sales-by-day', r, rep.owner), [['Date', 'Orders', 'Bills paid', `Sales (${cur()})`], ...d.periods.map((x) => [x.k, x.orders, x.bills, x.total]), [], ['Total', d.orders, d.bills, d.total]]);
+}
+function adminReports() {
+  const p = rep.admin, d = reportFor('admin'), r = periodRange(p), name = periodName(p, r);
+  const head = `<div class="head"><h1>Reports</h1></div>${periodPicker('admin')}`;
+  if (!d) return head + reportWait('admin');
+  const list = [...d.restaurants].sort((a, b) => b.total - a.total || b.orders - a.orders), curs = [...new Set(list.map((x) => x.currency))], one = curs.length <= 1;
+  const fm = (v, c) => fmtMoney(v, c || curs[0]), sum = (k) => list.reduce((a, x) => a + x[k], 0), total = sum('total'), bills = sum('bills');
+  const periods = []; for (const x of list) periods.push(...x.periods);
+  const ser = salesSeries(periods, r, (v) => fm(v), true), smx = Math.max(1, ...list.map((x) => x.total));
+  const status = (x) => (x.status === 'active' ? '' : ` <span class="chip ${x.status === 'suspended' ? 'cooking' : 'rejected'}">${x.status === 'suspended' ? 'Paused' : 'Removed'}</span>`);
+  return `${head}<p class="mute rnote">${esc(name[0].toUpperCase() + name.slice(1))} · all restaurants, every order and bill, archived ones included${p.loading ? ' · updating…' : ''}</p>
+    <div class="kpis"><div class="kpi"><small>Sales</small><b class="num">${one ? fm(total) : 'Mixed currencies'}</b><em>${nf(bills)} bills paid</em></div>
+      <div class="kpi"><small>Average bill</small><b class="num">${one ? fm(bills ? total / bills : 0) : '–'}</b></div>
+      <div class="kpi"><small>Orders</small><b class="num">${nf(sum('orders'))}</b><em>${nf(sum('rejected'))} rejected</em></div>
+      <div class="kpi"><small>Restaurants with sales</small><b>${list.filter((x) => x.bills).length}<em> / ${list.length}</em></b></div></div>
+    ${one && total ? `<section class="panel" style="margin-bottom:18px"><h2>Sales of all restaurants by ${ser.unit}</h2>${colChart(ser.points)}</section>` : ''}
+    <section class="panel" style="margin-bottom:18px"><h2>Restaurants side by side</h2>${list.length ? `<div class="tscroll"><table class="rtable"><thead><tr><th>Restaurant</th><th class="n">Sales</th><th class="share"></th><th class="n">Bills</th><th class="n">Average bill</th><th class="n">Orders</th><th class="n">Rejected</th></tr></thead><tbody>
+      ${list.map((x) => `<tr><td><b>${esc(x.name)}</b>${status(x)}</td><td class="n num nowrap">${fm(x.total, x.currency)}</td><td class="share"><span class="track"><i style="width:${(x.total / smx * 100).toFixed(1)}%"></i></span></td><td class="n num">${x.bills.toLocaleString('en-US')}</td><td class="n num nowrap">${fm(x.avg, x.currency)}</td><td class="n num">${x.orders.toLocaleString('en-US')}</td><td class="n num">${nf(x.rejected)}</td></tr>`).join('')}
+      </tbody>${list.length > 1 && one ? `<tfoot><tr><td>All restaurants</td><td class="n num nowrap">${fm(total)}</td><td class="share"></td><td class="n num">${bills.toLocaleString('en-US')}</td><td class="n num nowrap">${fm(bills ? total / bills : 0)}</td><td class="n num">${sum('orders').toLocaleString('en-US')}</td><td class="n num">${nf(sum('rejected'))}</td></tr></tfoot>` : ''}</table></div>` : '<p class="empty">No restaurants yet.</p>'}</section>
+    <div class="rdl-btns"><button class="btn soft" data-a="rcsv" data-k="restaurants">${I.list} Download this table (CSV)</button><button class="btn soft" data-a="rcsv" data-k="months">${I.list} Download each restaurant by month (CSV)</button></div>`;
+}
+function adminCsv(k) {
+  const d = rep.admin.data, r = periodRange(rep.admin); if (!d) return;
+  const label = { active: 'Active', suspended: 'Paused', deleted: 'Removed' };
+  if (k === 'months') return downloadCsv(csvName('restaurants-by-month', r, rep.admin), [['Restaurant', 'Month', 'Orders', 'Bills paid', 'Sales', 'Currency'], ...d.restaurants.flatMap((x) => x.periods.map((m) => [x.name, m.k, m.orders, m.bills, m.total, x.currency]))]);
+  downloadCsv(csvName('restaurants', r, rep.admin), [['Restaurant', 'Status', 'Sales', 'Bills paid', 'Average bill', 'Orders', 'Rejected orders', 'Currency'], ...[...d.restaurants].sort((a, b) => b.total - a.total).map((x) => [x.name, label[x.status] || x.status, x.total, x.bills, x.avg, x.orders, x.rejected, x.currency])]);
 }
 function qrSvg(text) {
   const q = window.qrcode(0, 'M'); q.addData(text); q.make();
@@ -667,13 +802,14 @@ const fmtMoney = (n, c) => `${c || 'Rs'} ${Math.round(n || 0).toLocaleString('en
 function adminShell(body) {
   const tab = route.tab;
   return `<header class="bar"><div class="in2"><div class="brand"><div class="mark">${I.gear}</div><div><b>Restaurant platform</b><small>Super admin${AD?.admin ? ' · ' + esc(AD.admin.username) : ''}</small></div></div>
-    <nav class="nav"><a href="#admin" class="${tab ? '' : 'on'}">${I.chart}Restaurants</a><a href="#admin-activity" class="${tab === 'activity' ? 'on' : ''}">${I.list}Activity</a><a href="#admin-account" class="${tab === 'account' ? 'on' : ''}">${I.gear}Account</a></nav>
+    <nav class="nav"><a href="#admin" class="${tab ? '' : 'on'}">${I.chart}Restaurants</a><a href="#admin-reports" class="${tab === 'reports' ? 'on' : ''}">${I.report}Reports</a><a href="#admin-activity" class="${tab === 'activity' ? 'on' : ''}">${I.list}Activity</a><a href="#admin-account" class="${tab === 'account' ? 'on' : ''}">${I.gear}Account</a></nav>
     <div class="tools"><button class="ib" data-a="signout" title="Sign out" aria-label="Sign out">${I.out}</button></div></div></header>
     <main class="main" id="main">${body}</main>`;
 }
 function renderAdmin() {
   if (!AD) return;
   document.title = 'Super admin';
+  if (route.tab === 'reports') { const y = window.scrollY; $('#app').innerHTML = adminShell(adminReports()); window.scrollTo(0, y); return; }
   if (route.tab === 'activity') {
     $('#app').innerHTML = adminShell(`<div class="head"><h1>Activity</h1></div><p class="mute" style="margin-top:-8px">Sign-ins and every change made in the super admin portal, newest first.</p>${logList(AD.log)}`);
     return;
@@ -729,7 +865,7 @@ function twofaPanel() {
 function purgeModal(id) {
   const r = AD.restaurants.find((x) => x.id === id); if (!r) return;
   openModal(`${mhead('Delete forever')}<form class="db" data-f="purge" data-id="${esc(id)}" id="pgform"><div class="banner wait" style="margin:0 0 12px">${I.trash}This deletes ${esc(r.name)}'s menu, tables, orders, sales, restore points and archive. It cannot be undone.</div>
-    <p class="mute" style="margin-top:0">If the data might be needed later, ask the owner to download a backup first.</p>
+    <p class="mute" style="margin-top:0">If the data might be needed later, ask the restaurant to download a backup first (Admin → Settings).</p>
     <label class="field"><span>Type <b>${esc(r.name)}</b> to confirm</span><input class="in" id="pg-name" autocomplete="off" required></label><p class="err" id="pg-err"></p></form>
     <div class="df"><button class="btn soft" data-a="close">Cancel</button><button class="btn danger" style="flex:1" type="submit" form="pgform">Delete forever</button></div>`);
 }
@@ -758,6 +894,8 @@ function filterCards() {
   for (const c of $$('.rcard')) c.hidden = !!q && !q.split(/\s+/).every((w) => c.dataset.hay.includes(w));
 }
 document.addEventListener('input', (e) => { if (e.target.id === 'rsearch') filterCards(); });
+// dates being typed for a report stay when the screen updates; they apply when Show is pressed
+document.addEventListener('input', (e) => { const f = e.target.closest('[data-f=rdates]'); if (f) { const p = rep[f.dataset.w]; p.da = $('#rp-a').value; p.db = $('#rp-b').value; } });
 const pwGen = () => { const a = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789', b = new Uint32Array(12); crypto.getRandomValues(b); return [...b].map((x) => a[x % a.length]).join(''); };
 let restCtx = null;
 function restModal(id) {
@@ -795,9 +933,9 @@ function createdModal(p, r) {
   openModal(`${mhead('Restaurant registered')}<div class="db"><div class="banner ok" style="margin:0 0 14px">${I.check}${esc(p.name)} has its own portals, menu, tables and data.</div>
     <p style="margin:0 0 10px">Give these to the restaurant. The password is shown only now.</p>
     <dl class="rdl" style="margin:0"><div><dt>Address</dt><dd>${esc(url)}</dd></div><div><dt>Username</dt><dd><code>${esc(p.username)}</code></dd></div><div><dt>Password</dt><dd><code>${esc(p.password)}</code></dd></div>
-    <div><dt>Portal PINs</dt><dd>Owner 1111 · Reception 2222 · Kitchen 3333 · Waiter 4444</dd></div></dl>
-    <p class="hint">The owner should change the PINs right away in Owner → Settings, and print the table QR codes from Owner → Tables &amp; QR.</p></div>
-    <div class="df"><button class="btn soft" data-a="copycreds" data-t="${esc(`${p.name}\nAddress: ${url}\nUsername: ${p.username}\nPassword: ${p.password}\nPortal PINs: Owner 1111, Reception 2222, Kitchen 3333, Waiter 4444 (change them in Owner > Settings)`)}">Copy</button><button class="btn" style="flex:1" data-a="close">Done</button></div>`);
+    <div><dt>Portal PINs</dt><dd>Admin 1111 · Reception 2222 · Kitchen 3333 · Waiter 4444</dd></div></dl>
+    <p class="hint">The restaurant should change the PINs right away in Admin → Settings, and print the table QR codes from Admin → Tables &amp; QR.</p></div>
+    <div class="df"><button class="btn soft" data-a="copycreds" data-t="${esc(`${p.name}\nAddress: ${url}\nUsername: ${p.username}\nPassword: ${p.password}\nPortal PINs: Admin 1111, Reception 2222, Kitchen 3333, Waiter 4444 (change them in Admin > Settings)`)}">Copy</button><button class="btn" style="flex:1" data-a="close">Done</button></div>`);
   void r;
 }
 
@@ -963,6 +1101,9 @@ document.addEventListener('click', async (e) => {
       printHtml(`<div class="bill"><h2 style="text-align:center">${esc(S.settings.name)}</h2><p style="text-align:center">Table ${n} · ${new Date().toLocaleString()}</p><hr>${Object.entries(lines).map(([k, v]) => `<div class="tot"><span>${v.q} × ${esc(k)}</span><span>${money(v.v)}</span></div>`).join('')}<hr><div class="tot"><span>Subtotal</span><span>${money(sub)}</span></div><div class="tot"><span>Tax</span><span>${money(tax)}</span></div><div class="tot b"><span>TOTAL</span><span>${money(sub + tax)}</span></div><p style="text-align:center">Thank you!</p></div>`); break; }
     case 'avail': await act('toggleItem', { id }); break;
     case 'range': ui.ownerRange = el.dataset.k; render(); break;
+    case 'rper': { const p = rep[el.dataset.w]; p.k = el.dataset.k; if (p.k === 'custom' && !p.a) { const r = periodRange({ k: 'month' }); p.a = ymd(new Date(r.from)); p.b = ymd(new Date()); } (el.dataset.w === 'owner' ? render : renderAdmin)(); break; }
+    case 'rreload': { const p = rep[el.dataset.w]; p.dataKey = null; p.err = ''; (el.dataset.w === 'owner' ? render : renderAdmin)(); break; }
+    case 'rcsv': if (route.view === 'admin') adminCsv(el.dataset.k); else ownerCsv(el.dataset.k); break;
     case 'ofilter': ui.orderFilter = el.dataset.k; render(); break;
     case 'cat': ui.ownerCat = id; render(); break;
     case 'catmove': await act('moveCategory', { id, dir: +el.dataset.dir }); break;
@@ -1012,6 +1153,13 @@ document.addEventListener('submit', async (e) => {
   const k = f.dataset.f, btn = f.querySelector('button:not([type=button])') || $('#ov .df .btn:last-child');
   if (btn) btn.disabled = true;
   let ok = null;
+  if (k === 'rdates') {
+    const p = rep[f.dataset.w], a = $('#rp-a').value, b = $('#rp-b').value;
+    if (btn) btn.disabled = false;
+    if (!a || !b || b < a) { toast('Choose a start date and an end date on or after it', true); return; }
+    p.a = a; p.b = b; p.da = p.db = undefined; (f.dataset.w === 'owner' ? render : renderAdmin)();
+    return;
+  }
   if (k === 'signin') {
     const need2 = !$('#si-2fa').hidden;
     try {
